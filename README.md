@@ -8,7 +8,9 @@
 ### Program Details
 
 - Evolves a complex wave function `psi(x, y, z, t)` with an `H1` finite-element discretization built on MFEM.
-- Uses a tetrahedral cube mesh from MFEM and refines it more aggressively near the singular central potential.
+- Uses a structured `104 × 52 × 52` hexahedral grid (281,216 rectangular elements) on `[0, 1]^3`.
+- Identifies opposite cube faces periodically in the `x`, `y`, and `z` directions.
+- Uniform and potential-based center refinement are disabled in the current configuration (`base_uniform_refs = 0`, `coeff_refiner_max_elements = 0`).
 - Uses an initial Gaussian packet near `(0.2, 0.5, 0.5)` traveling in the positive `x` direction.
 - Uses a central potential `V(r) = -k / r^2` centered at `(0.5, 0.5, 0.5)`.
 - Constants are set so `V(r = 0.25) = -5e2`, with a clamp near the center at about `-1.66667e5`.
@@ -20,12 +22,14 @@
 
 ### Requirements
 
-- Zig 0.16.0
+- Zig 0.17.1
+- Slang's `slangc` shader compiler on `PATH` (used by Kompute)
+- Vulkan development headers and loader (used by Kompute)
 
 ### Instructions
 
 ```bash
-zig build -Doptimize=ReleaseSafe
+zig build -Doptimize=safe
 ```
 
 Binary output:
@@ -36,7 +40,7 @@ Binary output:
 ## Run
 
 ```bash
-zig build -Doptimize=ReleaseSafe run
+zig build -Doptimize=safe run
 ```
 
 Run output includes:

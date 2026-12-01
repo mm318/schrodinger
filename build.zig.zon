@@ -3,12 +3,12 @@
     .version = "0.0.1",
     .fingerprint = 0x7500392784adb00f, // Changing this has security and trust implications.
 
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
 
     .dependencies = .{
         .mfem = .{
-            .url = "https://github.com/mm318/mfem/archive/66d58c75ef969caa706a13e4e8403979e6b4903d.tar.gz",
-            .hash = "mfem-4.9.0-gNcFhNpKbwGZRlAZgMqDZ9LyjmuWO6Yp6tvUqGyIMWX0",
+            .url = "https://github.com/mm318/mfem/archive/4afc8a29ba5541120a1a9e4fc992adeeff7d0577.tar.gz",
+            .hash = "mfem-4.10.0+cec2c875c07a-gNcFhOOXhQEsv0xdSF1PMCyPRL7-J3wd6Q_uj3UWTfz6",
         },
     },
 
