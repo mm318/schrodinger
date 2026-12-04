@@ -7,8 +7,8 @@
 
     .dependencies = .{
         .mfem = .{
-            .url = "https://github.com/mm318/mfem/archive/4afc8a29ba5541120a1a9e4fc992adeeff7d0577.tar.gz",
-            .hash = "mfem-4.10.0+cec2c875c07a-gNcFhOOXhQEsv0xdSF1PMCyPRL7-J3wd6Q_uj3UWTfz6",
+            .url = "https://github.com/mm318/mfem/archive/63406220ed4e060e5d061696ece76778bab54664.tar.gz",
+            .hash = "mfem-4.10.0+cec2c875c07a-gNcFhBWchQHdM_Eq5NXXTivb0OS3edXIPfN9hbh-HDgX",
         },
     },
 

@@ -6,20 +6,31 @@ const cm = @import("cmfem");
 const Nt: usize = 100;
 const T0: f64 = 0.0;
 const Tf: f64 = 0.006;
-const reltol: f64 = 1.0e-6;
-const abstol: f64 = 1.0e-9;
-const internal_substeps: usize = 40;
 
-const fem_order: c_int = 1;
+// Classical RK4 is stable on a purely imaginary spectrum while |omega| * dt <= 2 * sqrt(2).
+const rk4_imag_stability_limit: f64 = 2.0 * std.math.sqrt2;
+const time_step_safety: f64 = 0.85;
+const spectral_radius_iterations: usize = 40;
+// ARKODE's "no implicit table" id, selecting a purely explicit method.
+const arkode_dirk_none: c_int = -1;
+
+// Order-4 elements need about 5 nodes per wavelength; lower orders need many more.
+// Element size matters too: order-p elements have narrow stop bands at k * H = m * pi
+// (m = 1 .. p-1, H = element width), so elements_per_axis must keep every m * pi / H
+// outside the packet spectrum. For the current packet that rules out 14-19, 21-29 and
+// 41-59 elements; startup prints a warning for those.
+const fem_order: c_int = 4;
+const elements_per_axis: usize = 40;
 const base_uniform_refs: usize = 0;
-const coeff_refiner_max_elements: c_longlong = 0;
-const coeff_refiner_threshold: f64 = 0.03;
-const coeff_refiner_nc_limit: c_int = 0;
+const nodes_per_axis = @as(usize, @intCast(fem_order)) * (elements_per_axis << base_uniform_refs);
+const min_nodes_per_wavelength: f64 = 5.0;
 
 const domain_x: f64 = 1.0;
 const domain_y: f64 = 1.0;
 const domain_z: f64 = 1.0;
 const two_pi: f64 = 2.0 * std.math.pi;
+// Upper bound on fixed RK4 substeps per output interval, far above the 11 the current mesh needs.
+const max_internal_substeps: f64 = 1.0e6;
 
 const packet_radius: f64 = 0.1;
 const packet_x0: f64 = 0.2;
@@ -32,28 +43,46 @@ const packet_kx: f64 = two_pi * packet_mode_x;
 const packet_ky: f64 = two_pi * packet_mode_y;
 const packet_kz: f64 = two_pi * packet_mode_z;
 const packet_group_velocity_x: f64 = packet_kx;
+const packet_wavenumber = @sqrt(packet_kx * packet_kx + packet_ky * packet_ky + packet_kz * packet_kz);
+// |psi|^2 of the packet is Gaussian in k with standard deviation 1 / (sqrt(2) * radius);
+// four of those cover all but a negligible part of the spectrum.
+const packet_wavenumber_halfwidth = 4.0 / (std.math.sqrt2 * packet_radius);
 
 const potential_center_x: f64 = 0.5;
 const potential_center_y: f64 = 0.5;
 const potential_center_z: f64 = 0.5;
 const potential_reference_radius: f64 = 0.25;
 const potential_reference_abs: f64 = 5.0e2;
-const center_potential_abs: f64 = 1.6666666666666667e5;
-const potential_k = potential_reference_abs * potential_reference_radius * potential_reference_radius;
-const singularity_radius = @sqrt(potential_k / center_potential_abs);
-const singularity_radius2 = singularity_radius * singularity_radius;
+// Coulomb strength g of V(r) = -g / sqrt(r^2 + a^2), fixed by the unsoftened value
+// -potential_reference_abs at potential_reference_radius. With hbar = m = 1 and unit
+// charges, 1 / g is the Bohr radius in domain units.
+const potential_strength = potential_reference_abs * potential_reference_radius;
+const bohr_radius = 1.0 / potential_strength;
+// Softening length a of the core. A nucleus is a point on this scale, so a is purely a
+// numerical cutoff: about one node spacing is the sharpest core the mesh can represent.
+// Scattering with momentum transfer q stays point-like while q * a is below about 0.3.
+const potential_core_radius: f64 = 0.006;
+const potential_core_radius2 = potential_core_radius * potential_core_radius;
+const center_potential_abs = potential_strength / potential_core_radius;
 
-const inline_mesh =
+// Mesh resolution of the incident packet and of the fastest oscillation inside the well.
+const node_spacing = domain_x / @as(f64, @floatFromInt(nodes_per_axis));
+const packet_nodes_per_wavelength = two_pi / (packet_wavenumber * node_spacing);
+const core_wavenumber = @sqrt(packet_wavenumber * packet_wavenumber + 2.0 * center_potential_abs);
+const core_nodes_per_wavelength = two_pi / (core_wavenumber * node_spacing);
+
+// Cubic elements: scattered waves travel in every direction, so resolve all axes equally.
+const inline_mesh = std.fmt.comptimePrint(
     \\MFEM INLINE mesh v1.0
     \\
     \\type = hex
-    \\nx = 104
-    \\ny = 52
-    \\nz = 52
-    \\sx = 1.0
-    \\sy = 1.0
-    \\sz = 1.0
-;
+    \\nx = {d}
+    \\ny = {d}
+    \\nz = {d}
+    \\sx = {d}
+    \\sy = {d}
+    \\sz = {d}
+, .{ elements_per_axis, elements_per_axis, elements_per_axis, domain_x, domain_y, domain_z });
 
 const Diagnostics = struct {
     norm: f64,
@@ -97,24 +126,52 @@ fn circularMeanCoord(sum_sin: f64, sum_cos: f64, length: f64) f64 {
     return if (coord >= length) coord - length else coord;
 }
 
-/// Computes the squared distance from a point to the potential center.
+/// Computes the squared minimum-image distance from a point to the potential center.
 fn radius2FromPoint(x: ?*const cm.CMFEM_Vector) f64 {
     const xcoord = pointCoord(x, 0);
     const ycoord = pointCoord(x, 1);
     const zcoord = pointCoord(x, 2);
-    return sqr(xcoord - potential_center_x) +
-        sqr(ycoord - potential_center_y) +
-        sqr(zcoord - potential_center_z);
+    return sqr(periodicOffset(xcoord, potential_center_x, domain_x)) +
+        sqr(periodicOffset(ycoord, potential_center_y, domain_y)) +
+        sqr(periodicOffset(zcoord, potential_center_z, domain_z));
 }
 
-/// Evaluates the attractive inverse-square potential with a clamped core.
+/// Evaluates the attractive Coulomb potential with a softened core.
 fn potentialAtPoint(x: ?*const cm.CMFEM_Vector) f64 {
-    return -potential_k / @max(radius2FromPoint(x), singularity_radius2);
+    return -potential_strength / @sqrt(radius2FromPoint(x) + potential_core_radius2);
 }
 
-/// Evaluates the positive refinement indicator matching the potential strength.
-fn indicatorAtPoint(x: ?*const cm.CMFEM_Vector) f64 {
-    return potential_k / @max(radius2FromPoint(x), singularity_radius2);
+/// Returns the radius around the potential center inside which the local wavelength
+/// has fewer than min_nodes_per_wavelength nodes (zero when the whole well is resolved).
+fn underResolvedCoreRadius() f64 {
+    const resolvable_wavenumber = two_pi / (min_nodes_per_wavelength * node_spacing);
+    const excess = sqr(resolvable_wavenumber) - sqr(packet_wavenumber);
+    if (excess <= 0.0) {
+        return std.math.inf(f64);
+    }
+
+    // The local wavenumber is sqrt(k^2 + 2 g / sqrt(r^2 + a^2)).
+    const soft_radius = 2.0 * potential_strength / excess;
+    if (soft_radius <= potential_core_radius) {
+        return 0.0;
+    }
+    return @sqrt(sqr(soft_radius) - potential_core_radius2);
+}
+
+/// Returns the first element stop band k = m * pi / H that falls inside the incident
+/// packet's wavenumber range, or null when the spectrum avoids all of them.
+fn stopBandInPacketSpectrum() ?f64 {
+    const element_width = domain_x / @as(f64, @floatFromInt(elements_per_axis << base_uniform_refs));
+    const k_min = packet_wavenumber - packet_wavenumber_halfwidth;
+    const k_max = packet_wavenumber + packet_wavenumber_halfwidth;
+    var m: usize = 1;
+    while (m < @as(usize, @intCast(fem_order))) : (m += 1) {
+        const band = @as(f64, @floatFromInt(m)) * std.math.pi / element_width;
+        if (band >= k_min and band <= k_max) {
+            return band;
+        }
+    }
+    return null;
 }
 
 /// Evaluates the real part of the initial Gaussian wave packet.
@@ -179,70 +236,42 @@ fn potentialCallback(x: ?*const cm.CMFEM_Vector, context: ?*anyopaque) callconv(
     return potentialAtPoint(x);
 }
 
-/// C callback that exposes the refinement indicator to MFEM.
-fn indicatorCallback(x: ?*const cm.CMFEM_Vector, context: ?*anyopaque) callconv(.c) f64 {
-    _ = context;
-    return indicatorAtPoint(x);
+/// Assembles the row-sum lumped mass: entry i is the integral of basis function i.
+fn assembleLumpedMass(
+    fes: *cm.CMFEM_FiniteElementSpace,
+    one: *cm.CMFEM_ConstantCoefficient,
+    mass_diag: *cm.CMFEM_Vector,
+) !void {
+    const form = cm.CMFEM_LinearForm_New(fes) orelse return error.SetupFailed;
+    defer cm.CMFEM_LinearForm_Delete(form);
+
+    cm.CMFEM_LinearForm_AddDomainIntegratorDliCc(form, one);
+    cm.CMFEM_LinearForm_Assemble(form);
+    cm.CMFEM_LinearForm_CopyToVector(form, mass_diag);
 }
 
-/// Builds a constrained mass matrix with a constant coefficient.
-fn buildConstantMassMatrix(
-    fes: *cm.CMFEM_FiniteElementSpace,
-    ess_tdof_list: *cm.CMFEM_ArrayInt,
-    coefficient: *cm.CMFEM_ConstantCoefficient,
-) !*cm.CMFEM_SparseMatrix {
-    const form = cm.CMFEM_BilinearForm_New(fes) orelse return error.SetupFailed;
-    defer cm.CMFEM_BilinearForm_Delete(form);
-
-    // Assemble the bilinear form, then extract the constrained true-dof matrix.
-    cm.CMFEM_BilinearForm_SetDiagonalPolicyOne(form);
-    cm.CMFEM_BilinearForm_AddDomainIntegratorMiCc(form, coefficient);
-    cm.CMFEM_BilinearForm_Assemble(form);
-    cm.CMFEM_BilinearForm_Finalize(form);
-    const temp = cm.CMFEM_SparseMatrix_New() orelse return error.SetupFailed;
-    defer cm.CMFEM_SparseMatrix_Delete(temp);
-    cm.CMFEM_BilinearForm_FormSystemMatrixSm(form, ess_tdof_list, temp);
-    return cm.CMFEM_SparseMatrix_NewCopy(temp) orelse return error.SetupFailed;
+/// Returns the entries of an MFEM vector as a slice over its own storage.
+fn vectorData(vector: *cm.CMFEM_Vector) []f64 {
+    const len = @as(usize, @intCast(cm.CMFEM_Vector_Size(vector)));
+    return cm.CMFEM_Vector_GetData(vector)[0..len];
 }
 
-/// Builds a constrained mass-like matrix with a spatially varying coefficient.
-fn buildFunctionMassMatrix(
-    fes: *cm.CMFEM_FiniteElementSpace,
-    ess_tdof_list: *cm.CMFEM_ArrayInt,
-    coefficient: *cm.CMFEM_FunctionCoefficient,
-) !*cm.CMFEM_SparseMatrix {
-    const form = cm.CMFEM_BilinearForm_New(fes) orelse return error.SetupFailed;
-    defer cm.CMFEM_BilinearForm_Delete(form);
-
-    // Assemble the bilinear form, then extract the constrained true-dof matrix.
-    cm.CMFEM_BilinearForm_SetDiagonalPolicyOne(form);
-    cm.CMFEM_BilinearForm_AddDomainIntegratorMiFc(form, coefficient);
-    cm.CMFEM_BilinearForm_Assemble(form);
-    cm.CMFEM_BilinearForm_Finalize(form);
-    const temp = cm.CMFEM_SparseMatrix_New() orelse return error.SetupFailed;
-    defer cm.CMFEM_SparseMatrix_Delete(temp);
-    cm.CMFEM_BilinearForm_FormSystemMatrixSm(form, ess_tdof_list, temp);
-    return cm.CMFEM_SparseMatrix_NewCopy(temp) orelse return error.SetupFailed;
+/// Returns the entries of an MFEM grid function as a slice over its own storage.
+fn gridFunctionData(grid_function: *cm.CMFEM_GridFunction) []f64 {
+    const len = @as(usize, @intCast(cm.CMFEM_GridFunction_Size(grid_function)));
+    return cm.CMFEM_GridFunction_GetData(grid_function)[0..len];
 }
 
-/// Builds a constrained diffusion matrix for the kinetic-energy operator.
-fn buildDiffusionMatrix(
-    fes: *cm.CMFEM_FiniteElementSpace,
-    ess_tdof_list: *cm.CMFEM_ArrayInt,
-    coefficient: *cm.CMFEM_ConstantCoefficient,
-) !*cm.CMFEM_SparseMatrix {
+/// Builds the matrix-free stiffness operator for the kinetic-energy term.
+fn buildStiffnessOperator(fes: *cm.CMFEM_FiniteElementSpace) !*cm.CMFEM_BilinearForm {
     const form = cm.CMFEM_BilinearForm_New(fes) orelse return error.SetupFailed;
-    defer cm.CMFEM_BilinearForm_Delete(form);
+    errdefer cm.CMFEM_BilinearForm_Delete(form);
 
-    // Assemble the bilinear form, then extract the constrained true-dof matrix.
-    cm.CMFEM_BilinearForm_SetDiagonalPolicyOne(form);
-    cm.CMFEM_BilinearForm_AddDomainIntegratorDiCc(form, coefficient);
+    // Partial assembly keeps only quadrature-point data, so high-order elements stay cheap.
+    cm.CMFEM_BilinearForm_SetAssemblyLevelPartial(form);
+    cm.CMFEM_BilinearForm_AddDomainIntegratorDi(form);
     cm.CMFEM_BilinearForm_Assemble(form);
-    cm.CMFEM_BilinearForm_Finalize(form);
-    const temp = cm.CMFEM_SparseMatrix_New() orelse return error.SetupFailed;
-    defer cm.CMFEM_SparseMatrix_Delete(temp);
-    cm.CMFEM_BilinearForm_FormSystemMatrixSm(form, ess_tdof_list, temp);
-    return cm.CMFEM_SparseMatrix_NewCopy(temp) orelse return error.SetupFailed;
+    return form;
 }
 
 const SetupTimer = struct {
@@ -269,34 +298,69 @@ const SetupTimer = struct {
 };
 
 const Simulation = struct {
+    gpa: std.mem.Allocator,
     mesh: *cm.CMFEM_Mesh,
     fec: *cm.CMFEM_H1FeCollection,
     fes: *cm.CMFEM_FiniteElementSpace,
-    ess_bdr: *cm.CMFEM_ArrayInt,
-    ess_tdof_list: *cm.CMFEM_ArrayInt,
-    stiffness_mat: *cm.CMFEM_SparseMatrix,
-    potential_mat: *cm.CMFEM_SparseMatrix,
+    // One Hamiltonian channel per component of psi. A partially assembled form keeps
+    // mutable work vectors, so each thread needs its own form and buffers.
+    real_part: Channel,
+    imag_part: Channel,
     mass_diag: *cm.CMFEM_Vector,
-    x_coord: *cm.CMFEM_Vector,
-    y_coord: *cm.CMFEM_Vector,
-    z_coord: *cm.CMFEM_Vector,
-    state_real: *cm.CMFEM_Vector,
-    state_imag: *cm.CMFEM_Vector,
-    rhs_vec: *cm.CMFEM_Vector,
-    solve_vec: *cm.CMFEM_Vector,
-    real_gf: *cm.CMFEM_GridFunction,
-    imag_gf: *cm.CMFEM_GridFunction,
+    mass: []f64,
+    inv_mass: []f64,
+    potential: []f64,
+    x_coord: []f64,
+    y_coord: []f64,
+    z_coord: []f64,
     prob_gf: *cm.CMFEM_GridFunction,
-    potential_gf: *cm.CMFEM_GridFunction,
+    prob: []f64,
+    io: std.Io,
     paraview: *cm.CMFEM_ParaViewDataCollection,
+    warned_serial: bool = false,
     ndofs: usize,
 
+    /// Stiffness operator plus input/output buffers for one component of psi.
+    const Channel = struct {
+        stiffness: *cm.CMFEM_BilinearForm,
+        state_vec: *cm.CMFEM_Vector,
+        kinetic_vec: *cm.CMFEM_Vector,
+        state: []f64,
+        kinetic: []f64,
+
+        fn init(fes: *cm.CMFEM_FiniteElementSpace, ndofs: usize) !Channel {
+            const stiffness = try buildStiffnessOperator(fes);
+            errdefer cm.CMFEM_BilinearForm_Delete(stiffness);
+            const state_vec = cm.CMFEM_Vector_NewSize(@intCast(ndofs)) orelse return error.SetupFailed;
+            errdefer cm.CMFEM_Vector_Delete(state_vec);
+            const kinetic_vec = cm.CMFEM_Vector_NewSize(@intCast(ndofs)) orelse return error.SetupFailed;
+            return .{
+                .stiffness = stiffness,
+                .state_vec = state_vec,
+                .kinetic_vec = kinetic_vec,
+                .state = vectorData(state_vec),
+                .kinetic = vectorData(kinetic_vec),
+            };
+        }
+
+        fn deinit(self: *Channel) void {
+            cm.CMFEM_Vector_Delete(self.kinetic_vec);
+            cm.CMFEM_Vector_Delete(self.state_vec);
+            cm.CMFEM_BilinearForm_Delete(self.stiffness);
+        }
+
+        /// Computes kinetic = K state.
+        fn applyStiffness(self: *Channel) void {
+            cm.CMFEM_BilinearForm_Mult(self.stiffness, self.state_vec, self.kinetic_vec);
+        }
+    };
+
     /// Creates all mesh, FEM, operator, state, and output resources.
-    fn init(io: std.Io) !Simulation {
+    fn init(io: std.Io, gpa: std.mem.Allocator) !Simulation {
         std.debug.print("\n3D Schrödinger FEM setup:\n", .{});
         var setup_timer = SetupTimer.init(io);
 
-        // Build the base structured mesh before localized coefficient refinement.
+        // Build the base structured mesh.
         var mesh = cm.CMFEM_Mesh_New() orelse return error.SetupFailed;
         errdefer cm.CMFEM_Mesh_Delete(mesh);
         cm.CMFEM_Mesh_Load(mesh, inline_mesh, 1, 0, 0);
@@ -306,27 +370,13 @@ const Simulation = struct {
         }
         setup_timer.print("base mesh");
 
-        if (coeff_refiner_max_elements > 0) {
-            // Refine around the clamped singular potential so the center is resolved.
-            const indicator = cm.CMFEM_FunctionCoefficient_New(indicatorCallback, null) orelse return error.SetupFailed;
-            defer cm.CMFEM_FunctionCoefficient_Delete(indicator);
-            const coeff_refiner = cm.CMFEM_CoefficientRefiner_NewFc(indicator, fem_order) orelse return error.SetupFailed;
-            defer cm.CMFEM_CoefficientRefiner_Delete(coeff_refiner);
-            cm.CMFEM_CoefficientRefiner_SetIntRuleOrder(coeff_refiner, 2 * fem_order + 4);
-            cm.CMFEM_CoefficientRefiner_SetMaxElements(coeff_refiner, coeff_refiner_max_elements);
-            cm.CMFEM_CoefficientRefiner_SetThreshold(coeff_refiner, coeff_refiner_threshold);
-            cm.CMFEM_CoefficientRefiner_SetNCLimit(coeff_refiner, coeff_refiner_nc_limit);
-            _ = cm.CMFEM_CoefficientRefiner_PreprocessMesh(coeff_refiner, mesh);
-            setup_timer.print("center refinement");
-        }
-
         // Convert opposite cube faces to periodic identifications.
-        const periodic_mesh = cm.CMFEM_Mesh_NewPeriodic(mesh, 1.0, 1.0, 1.0) orelse return error.SetupFailed;
+        const periodic_mesh = cm.CMFEM_Mesh_NewPeriodic(mesh, domain_x, domain_y, domain_z) orelse return error.SetupFailed;
         cm.CMFEM_Mesh_Delete(mesh);
         mesh = periodic_mesh;
         setup_timer.print("periodic identification");
 
-        // Create the finite element space and the empty essential-dof lists.
+        // Create the finite element space.
         const dim = cm.CMFEM_Mesh_Dimension(mesh);
         const fec = cm.CMFEM_H1FeCollection_NewOrderDim(fem_order, dim) orelse return error.SetupFailed;
         errdefer cm.CMFEM_H1FeCollection_Delete(fec);
@@ -334,10 +384,13 @@ const Simulation = struct {
         errdefer cm.CMFEM_FiniteElementSpace_Delete(fes);
         setup_timer.print("finite element space");
 
-        const ess_bdr = cm.CMFEM_ArrayInt_New() orelse return error.SetupFailed;
-        errdefer cm.CMFEM_ArrayInt_Delete(ess_bdr);
-        const ess_tdof_list = cm.CMFEM_ArrayInt_New() orelse return error.SetupFailed;
-        errdefer cm.CMFEM_ArrayInt_Delete(ess_tdof_list);
+        // The lumped mass and the matrix-free stiffness act directly on true dofs,
+        // which requires a conforming space without constrained dofs.
+        const ndofs = @as(usize, @intCast(cm.CMFEM_FiniteElementSpace_GetTrueVSize(fes)));
+        if (cm.CMFEM_FiniteElementSpace_GetVSize(fes) != cm.CMFEM_FiniteElementSpace_GetTrueVSize(fes)) {
+            std.debug.print("ERROR: the finite element space has constrained dofs\n", .{});
+            return error.SetupFailed;
+        }
 
         // Prepare coefficient objects shared by operator assembly and projections.
         const one = cm.CMFEM_ConstantCoefficient_New(1.0) orelse return error.SetupFailed;
@@ -351,97 +404,98 @@ const Simulation = struct {
         const z_coef = cm.CMFEM_FunctionCoefficient_New(zCoordCallback, null) orelse return error.SetupFailed;
         defer cm.CMFEM_FunctionCoefficient_Delete(z_coef);
 
-        // Assemble the time-independent operators used by the Hamiltonian.
-        const mass_mat = try buildConstantMassMatrix(fes, ess_tdof_list, one);
-        defer cm.CMFEM_SparseMatrix_Delete(mass_mat);
-        setup_timer.print("mass matrix");
-        const stiffness_mat = try buildDiffusionMatrix(fes, ess_tdof_list, one);
-        errdefer cm.CMFEM_SparseMatrix_Delete(stiffness_mat);
-        setup_timer.print("stiffness matrix");
-        const potential_mat = try buildFunctionMassMatrix(fes, ess_tdof_list, potential_coef);
-        errdefer cm.CMFEM_SparseMatrix_Delete(potential_mat);
-        setup_timer.print("potential matrix");
-
-        const ndofs = @as(usize, @intCast(cm.CMFEM_FiniteElementSpace_GetTrueVSize(fes)));
-
         // A consistent mass solve inside every RHS evaluation is too expensive
-        // here. Use the positive diagonal mass approximation for both evolution
-        // and diagnostics so the dynamics and reported norm stay aligned.
+        // here. Lump the mass by row sums instead; on these elements that equals
+        // Gauss-Lobatto quadrature at the nodes, so every entry is positive and the
+        // entries sum to the domain volume. The same diagonal mass is used for
+        // evolution and diagnostics so the dynamics and reported norm stay aligned.
         const mass_diag = cm.CMFEM_Vector_NewSize(@intCast(ndofs)) orelse return error.SetupFailed;
         errdefer cm.CMFEM_Vector_Delete(mass_diag);
-        cm.CMFEM_SparseMatrix_GetDiag(mass_mat, mass_diag);
+        try assembleLumpedMass(fes, one, mass_diag);
+        const mass = vectorData(mass_diag);
+        const inv_mass = try gpa.alloc(f64, ndofs);
+        errdefer gpa.free(inv_mass);
+        var total_mass: f64 = 0.0;
+        for (inv_mass, mass, 0..) |*inverse, entry, i| {
+            if (!(entry > 0.0)) {
+                std.debug.print("ERROR: lumped mass entry {} is not positive ({e})\n", .{ i, entry });
+                return error.SetupFailed;
+            }
+            total_mass += entry;
+            inverse.* = 1.0 / entry;
+        }
+        setup_timer.print("lumped mass");
+        std.debug.print("    lumped mass total = {d:.12} (domain volume = {d:.12})\n", .{
+            total_mass,
+            domain_x * domain_y * domain_z,
+        });
 
-        // Allocate cached coordinates, state vectors, and reusable RHS work space.
-        const x_coord = cm.CMFEM_Vector_NewSize(@intCast(ndofs)) orelse return error.SetupFailed;
-        errdefer cm.CMFEM_Vector_Delete(x_coord);
-        const y_coord = cm.CMFEM_Vector_NewSize(@intCast(ndofs)) orelse return error.SetupFailed;
-        errdefer cm.CMFEM_Vector_Delete(y_coord);
-        const z_coord = cm.CMFEM_Vector_NewSize(@intCast(ndofs)) orelse return error.SetupFailed;
-        errdefer cm.CMFEM_Vector_Delete(z_coord);
+        // Assemble the time-independent kinetic operator, once per thread.
+        var real_part = try Channel.init(fes, ndofs);
+        errdefer real_part.deinit();
+        var imag_part = try Channel.init(fes, ndofs);
+        errdefer imag_part.deinit();
+        setup_timer.print("stiffness operators");
 
-        const state_real = cm.CMFEM_Vector_NewSize(@intCast(ndofs)) orelse return error.SetupFailed;
-        errdefer cm.CMFEM_Vector_Delete(state_real);
-        const state_imag = cm.CMFEM_Vector_NewSize(@intCast(ndofs)) orelse return error.SetupFailed;
-        errdefer cm.CMFEM_Vector_Delete(state_imag);
-        const rhs_vec = cm.CMFEM_Vector_NewSize(@intCast(ndofs)) orelse return error.SetupFailed;
-        errdefer cm.CMFEM_Vector_Delete(rhs_vec);
-        const solve_vec = cm.CMFEM_Vector_NewSize(@intCast(ndofs)) orelse return error.SetupFailed;
-        errdefer cm.CMFEM_Vector_Delete(solve_vec);
+        // Without constrained dofs a grid function's entries are its true dofs, so
+        // nodal fields can be read and written directly.
+        const nodal_gf = cm.CMFEM_GridFunction_New(fes) orelse return error.SetupFailed;
+        defer cm.CMFEM_GridFunction_Delete(nodal_gf);
+        const nodal = gridFunctionData(nodal_gf);
 
-        // Allocate grid functions for projections, diagnostics, and output fields.
-        const real_gf = cm.CMFEM_GridFunction_New(fes) orelse return error.SetupFailed;
-        errdefer cm.CMFEM_GridFunction_Delete(real_gf);
-        const imag_gf = cm.CMFEM_GridFunction_New(fes) orelse return error.SetupFailed;
-        errdefer cm.CMFEM_GridFunction_Delete(imag_gf);
+        // Sample the potential at the nodes. With the lumped mass this makes the
+        // potential term diagonal, using the same quadrature as the mass itself.
+        const potential = try gpa.alloc(f64, ndofs);
+        errdefer gpa.free(potential);
+        cm.CMFEM_GridFunction_ProjectCoefficientFc(nodal_gf, potential_coef);
+        @memcpy(potential, nodal);
+
+        // Project physical coordinates once for the diagnostics.
+        const x_coord = try gpa.alloc(f64, ndofs);
+        errdefer gpa.free(x_coord);
+        const y_coord = try gpa.alloc(f64, ndofs);
+        errdefer gpa.free(y_coord);
+        const z_coord = try gpa.alloc(f64, ndofs);
+        errdefer gpa.free(z_coord);
+        cm.CMFEM_GridFunction_ProjectCoefficientFc(nodal_gf, x_coef);
+        @memcpy(x_coord, nodal);
+        cm.CMFEM_GridFunction_ProjectCoefficientFc(nodal_gf, y_coef);
+        @memcpy(y_coord, nodal);
+        cm.CMFEM_GridFunction_ProjectCoefficientFc(nodal_gf, z_coef);
+        @memcpy(z_coord, nodal);
+
         const prob_gf = cm.CMFEM_GridFunction_New(fes) orelse return error.SetupFailed;
         errdefer cm.CMFEM_GridFunction_Delete(prob_gf);
-        const potential_gf = cm.CMFEM_GridFunction_New(fes) orelse return error.SetupFailed;
-        errdefer cm.CMFEM_GridFunction_Delete(potential_gf);
-        cm.CMFEM_GridFunction_ProjectCoefficientFc(potential_gf, potential_coef);
-
-        // Project physical coordinates once so diagnostics can use true-dof values.
-        const coord_gf = cm.CMFEM_GridFunction_New(fes) orelse return error.SetupFailed;
-        defer cm.CMFEM_GridFunction_Delete(coord_gf);
-        cm.CMFEM_GridFunction_ProjectCoefficientFc(coord_gf, x_coef);
-        cm.CMFEM_GridFunction_GetTrueDofs(coord_gf, x_coord);
-        cm.CMFEM_GridFunction_ProjectCoefficientFc(coord_gf, y_coef);
-        cm.CMFEM_GridFunction_GetTrueDofs(coord_gf, y_coord);
-        cm.CMFEM_GridFunction_ProjectCoefficientFc(coord_gf, z_coef);
-        cm.CMFEM_GridFunction_GetTrueDofs(coord_gf, z_coord);
         setup_timer.print("state storage");
 
-        // Register all visualization fields with the ParaView data collection.
+        // Only the probability density is written; psi itself and the static
+        // potential would triple the size of every frame.
+        // One level of detail per polynomial degree writes each element's nodes exactly once.
         const paraview = cm.CMFEM_ParaViewDataCollection_New("schrodinger3d", mesh) orelse return error.SetupFailed;
         errdefer cm.CMFEM_ParaViewDataCollection_Delete(paraview);
-        cm.CMFEM_ParaViewDataCollection_SetLevelsOfDetail(paraview, 2);
+        cm.CMFEM_ParaViewDataCollection_SetLevelsOfDetail(paraview, fem_order);
         cm.CMFEM_ParaViewDataCollection_SetDataFormatBinary(paraview);
         cm.CMFEM_ParaViewDataCollection_SetHighOrderOutput(paraview, 1);
-        cm.CMFEM_ParaViewDataCollection_RegisterFieldGf(paraview, "psi_real", real_gf);
-        cm.CMFEM_ParaViewDataCollection_RegisterFieldGf(paraview, "psi_imag", imag_gf);
         cm.CMFEM_ParaViewDataCollection_RegisterFieldGf(paraview, "probability_density", prob_gf);
-        cm.CMFEM_ParaViewDataCollection_RegisterFieldGf(paraview, "potential", potential_gf);
 
         return .{
+            .gpa = gpa,
             .mesh = mesh,
             .fec = fec,
             .fes = fes,
-            .ess_bdr = ess_bdr,
-            .ess_tdof_list = ess_tdof_list,
-            .stiffness_mat = stiffness_mat,
-            .potential_mat = potential_mat,
+            .real_part = real_part,
+            .imag_part = imag_part,
             .mass_diag = mass_diag,
+            .mass = mass,
+            .inv_mass = inv_mass,
+            .potential = potential,
             .x_coord = x_coord,
             .y_coord = y_coord,
             .z_coord = z_coord,
-            .state_real = state_real,
-            .state_imag = state_imag,
-            .rhs_vec = rhs_vec,
-            .solve_vec = solve_vec,
-            .real_gf = real_gf,
-            .imag_gf = imag_gf,
             .prob_gf = prob_gf,
-            .potential_gf = potential_gf,
+            .prob = gridFunctionData(prob_gf),
             .paraview = paraview,
+            .io = io,
             .ndofs = ndofs,
         };
     }
@@ -449,30 +503,18 @@ const Simulation = struct {
     /// Releases the MFEM and output resources owned by the simulation.
     fn deinit(self: *Simulation) void {
         cm.CMFEM_ParaViewDataCollection_Delete(self.paraview);
-        cm.CMFEM_GridFunction_Delete(self.potential_gf);
         cm.CMFEM_GridFunction_Delete(self.prob_gf);
-        cm.CMFEM_GridFunction_Delete(self.imag_gf);
-        cm.CMFEM_GridFunction_Delete(self.real_gf);
-        cm.CMFEM_Vector_Delete(self.solve_vec);
-        cm.CMFEM_Vector_Delete(self.rhs_vec);
-        cm.CMFEM_Vector_Delete(self.state_imag);
-        cm.CMFEM_Vector_Delete(self.state_real);
-        cm.CMFEM_Vector_Delete(self.z_coord);
-        cm.CMFEM_Vector_Delete(self.y_coord);
-        cm.CMFEM_Vector_Delete(self.x_coord);
+        self.gpa.free(self.z_coord);
+        self.gpa.free(self.y_coord);
+        self.gpa.free(self.x_coord);
+        self.gpa.free(self.potential);
+        self.gpa.free(self.inv_mass);
         cm.CMFEM_Vector_Delete(self.mass_diag);
-        cm.CMFEM_SparseMatrix_Delete(self.potential_mat);
-        cm.CMFEM_SparseMatrix_Delete(self.stiffness_mat);
-        cm.CMFEM_ArrayInt_Delete(self.ess_tdof_list);
-        cm.CMFEM_ArrayInt_Delete(self.ess_bdr);
+        self.imag_part.deinit();
+        self.real_part.deinit();
         cm.CMFEM_FiniteElementSpace_Delete(self.fes);
         cm.CMFEM_H1FeCollection_Delete(self.fec);
         cm.CMFEM_Mesh_Delete(self.mesh);
-    }
-
-    /// Enforces homogeneous values on the essential true dofs of a vector.
-    fn zeroEssentialDofs(self: *Simulation, vector: *cm.CMFEM_Vector) void {
-        cm.CMFEM_Vector_SetSubVectorAi(vector, self.ess_tdof_list, 0.0);
     }
 
     /// Projects, normalizes, and copies the initial wave packet into ARKODE state.
@@ -481,82 +523,45 @@ const Simulation = struct {
         defer cm.CMFEM_FunctionCoefficient_Delete(real_coef);
         const imag_coef = cm.CMFEM_FunctionCoefficient_New(packetImagCallback, null) orelse return error.SetupFailed;
         defer cm.CMFEM_FunctionCoefficient_Delete(imag_coef);
+        const real_gf = cm.CMFEM_GridFunction_New(self.fes) orelse return error.SetupFailed;
+        defer cm.CMFEM_GridFunction_Delete(real_gf);
+        const imag_gf = cm.CMFEM_GridFunction_New(self.fes) orelse return error.SetupFailed;
+        defer cm.CMFEM_GridFunction_Delete(imag_gf);
 
-        // Project the analytic packet and pull the true dofs into evolution vectors.
-        cm.CMFEM_GridFunction_ProjectCoefficientFc(self.real_gf, real_coef);
-        cm.CMFEM_GridFunction_ProjectCoefficientFc(self.imag_gf, imag_coef);
-        cm.CMFEM_GridFunction_GetTrueDofs(self.real_gf, self.state_real);
-        cm.CMFEM_GridFunction_GetTrueDofs(self.imag_gf, self.state_imag);
-        self.zeroEssentialDofs(self.state_real);
-        self.zeroEssentialDofs(self.state_imag);
+        // Project the analytic packet at the nodes.
+        cm.CMFEM_GridFunction_ProjectCoefficientFc(real_gf, real_coef);
+        cm.CMFEM_GridFunction_ProjectCoefficientFc(imag_gf, imag_coef);
+        const real_values = gridFunctionData(real_gf);
+        const imag_values = gridFunctionData(imag_gf);
 
-        // Normalize with the same diagonal mass approximation used during evolution.
-        const norm2 = self.diagonalNorm();
-        if (norm2 > 0.0) {
-            const scale = 1.0 / @sqrt(norm2);
-            cm.CMFEM_Vector_Scale(self.state_real, scale);
-            cm.CMFEM_Vector_Scale(self.state_imag, scale);
+        // Normalize with the same lumped mass used during evolution.
+        var norm2: f64 = 0.0;
+        for (self.mass, real_values, imag_values) |mass, re, im| {
+            norm2 += mass * (re * re + im * im);
         }
+        const scale = if (norm2 > 0.0) 1.0 / @sqrt(norm2) else 1.0;
 
-        _ = self.updateGridFunctionsFromStateVectors();
-
-        // Pack the real and imaginary true-dof vectors into SUNDIALS complex storage.
-        const y = a.N_VGetCVec(sunvec_y);
-        for (0..self.ndofs) |i| {
-            y.data[i] = a.Complex.init(
-                cm.CMFEM_Vector_Get(self.state_real, @intCast(i)),
-                cm.CMFEM_Vector_Get(self.state_imag, @intCast(i)),
-            );
+        // Pack into SUNDIALS complex storage.
+        const y = a.N_VGetCVec(sunvec_y).data[0..self.ndofs];
+        for (y, real_values, imag_values) |*entry, re, im| {
+            entry.* = a.Complex.init(scale * re, scale * im);
         }
     }
 
-    /// Copies ARKODE complex state values into the MFEM real and imaginary vectors.
-    fn syncStateVectors(self: *Simulation, y: *const a.CVec) void {
-        for (0..self.ndofs) |i| {
-            cm.CMFEM_Vector_Set(self.state_real, @intCast(i), y.data[i].re);
-            cm.CMFEM_Vector_Set(self.state_imag, @intCast(i), y.data[i].im);
+    /// Writes |psi|^2 into the output field and returns the peak |psi|.
+    fn updateProbabilityDensity(self: *Simulation, y: []const a.Complex) f64 {
+        var peak_prob: f64 = 0.0;
+        for (self.prob, y) |*prob, entry| {
+            prob.* = entry.re * entry.re + entry.im * entry.im;
+            peak_prob = @max(peak_prob, prob.*);
         }
-    }
-
-    /// Updates output grid functions from state vectors and returns peak amplitude.
-    fn updateGridFunctionsFromStateVectors(self: *Simulation) f64 {
-        cm.CMFEM_GridFunction_SetFromTrueDofs(self.real_gf, self.state_real);
-        cm.CMFEM_GridFunction_SetFromTrueDofs(self.imag_gf, self.state_imag);
-
-        // Derive probability density from the reconstructed real and imaginary fields.
-        const local_size = @as(usize, @intCast(cm.CMFEM_GridFunction_Size(self.real_gf)));
-        var peak_amp: f64 = 0.0;
-        for (0..local_size) |i| {
-            const dof = @as(c_int, @intCast(i));
-            const real_value = cm.CMFEM_GridFunction_Get(self.real_gf, dof);
-            const imag_value = cm.CMFEM_GridFunction_Get(self.imag_gf, dof);
-            const prob = real_value * real_value + imag_value * imag_value;
-            cm.CMFEM_GridFunction_Set(self.prob_gf, dof, prob);
-            peak_amp = @max(peak_amp, @sqrt(prob));
-        }
-        return peak_amp;
-    }
-
-    /// Computes the diagonal-mass approximation of the wavefunction norm squared.
-    fn diagonalNorm(self: *Simulation) f64 {
-        var total: f64 = 0.0;
-
-        for (0..self.ndofs) |i| {
-            const dof = @as(c_int, @intCast(i));
-            const real_value = cm.CMFEM_Vector_Get(self.state_real, dof);
-            const imag_value = cm.CMFEM_Vector_Get(self.state_imag, dof);
-            total += cm.CMFEM_Vector_Get(self.mass_diag, dof) *
-                (real_value * real_value + imag_value * imag_value);
-        }
-
-        return total;
+        return @sqrt(peak_prob);
     }
 
     /// Computes norm, position moments, widths, and peak amplitude diagnostics.
-    fn computeDiagnostics(self: *Simulation, y: *const a.CVec) Diagnostics {
-        // Synchronize solver state before updating fields and moment sums.
-        self.syncStateVectors(y);
-        const peak_amp = self.updateGridFunctionsFromStateVectors();
+    fn computeDiagnostics(self: *Simulation, cvec: *const a.CVec) Diagnostics {
+        const y = cvec.data[0..self.ndofs];
+        const peak_amp = self.updateProbabilityDensity(y);
 
         var norm: f64 = 0.0;
         var sum_x_sin: f64 = 0.0;
@@ -566,17 +571,9 @@ const Simulation = struct {
         var sum_z_sin: f64 = 0.0;
         var sum_z_cos: f64 = 0.0;
 
-        // Accumulate diagonal-mass weighted circular coordinate moments.
-        for (0..self.ndofs) |i| {
-            const dof = @as(c_int, @intCast(i));
-            const real_value = cm.CMFEM_Vector_Get(self.state_real, dof);
-            const imag_value = cm.CMFEM_Vector_Get(self.state_imag, dof);
-            const weighted_prob = cm.CMFEM_Vector_Get(self.mass_diag, dof) *
-                (real_value * real_value + imag_value * imag_value);
-            const x = cm.CMFEM_Vector_Get(self.x_coord, dof);
-            const y_coord = cm.CMFEM_Vector_Get(self.y_coord, dof);
-            const z = cm.CMFEM_Vector_Get(self.z_coord, dof);
-
+        // Accumulate lumped-mass weighted circular coordinate moments.
+        for (self.mass, self.prob, self.x_coord, self.y_coord, self.z_coord) |mass, prob, x, y_coord, z| {
+            const weighted_prob = mass * prob;
             norm += weighted_prob;
             const x_angle = two_pi * x / domain_x;
             const y_angle = two_pi * y_coord / domain_y;
@@ -609,16 +606,8 @@ const Simulation = struct {
         var sum_dx2: f64 = 0.0;
         var sum_dy2: f64 = 0.0;
         var sum_dz2: f64 = 0.0;
-        for (0..self.ndofs) |i| {
-            const dof = @as(c_int, @intCast(i));
-            const real_value = cm.CMFEM_Vector_Get(self.state_real, dof);
-            const imag_value = cm.CMFEM_Vector_Get(self.state_imag, dof);
-            const weighted_prob = cm.CMFEM_Vector_Get(self.mass_diag, dof) *
-                (real_value * real_value + imag_value * imag_value);
-            const x = cm.CMFEM_Vector_Get(self.x_coord, dof);
-            const y_coord = cm.CMFEM_Vector_Get(self.y_coord, dof);
-            const z = cm.CMFEM_Vector_Get(self.z_coord, dof);
-
+        for (self.mass, self.prob, self.x_coord, self.y_coord, self.z_coord) |mass, prob, x, y_coord, z| {
+            const weighted_prob = mass * prob;
             sum_dx2 += sqr(periodicOffset(x, x_mean, domain_x)) * weighted_prob;
             sum_dy2 += sqr(periodicOffset(y_coord, y_mean, domain_y)) * weighted_prob;
             sum_dz2 += sqr(periodicOffset(z, z_mean, domain_z)) * weighted_prob;
@@ -636,22 +625,65 @@ const Simulation = struct {
         };
     }
 
-    /// Applies the discrete Hamiltonian H = -0.5 Laplacian + V to a state vector.
-    fn applyHamiltonian(self: *Simulation, state: *cm.CMFEM_Vector) void {
-        cm.CMFEM_SparseMatrix_Mult(self.stiffness_mat, state, self.rhs_vec);
-        cm.CMFEM_Vector_Scale(self.rhs_vec, 0.5);
-        cm.CMFEM_SparseMatrix_Mult(self.potential_mat, state, self.solve_vec);
-        cm.CMFEM_Vector_Add(self.rhs_vec, self.solve_vec);
+    /// Returns entry i of H psi = M^-1 (0.5 K psi) + V psi, given (K psi)_i.
+    inline fn hamiltonianEntry(self: *const Simulation, i: usize, kinetic: f64, psi: f64) f64 {
+        return 0.5 * kinetic * self.inv_mass[i] + self.potential[i] * psi;
     }
 
-    /// Solves the diagonal mass approximation into the reusable solve vector.
-    fn solveMass(self: *Simulation) void {
-        for (0..self.ndofs) |i| {
-            const dof = @as(c_int, @intCast(i));
-            const mass = cm.CMFEM_Vector_Get(self.mass_diag, dof);
-            const rhs = cm.CMFEM_Vector_Get(self.rhs_vec, dof);
-            cm.CMFEM_Vector_Set(self.solve_vec, dof, rhs / mass);
+    /// Reports once that no worker thread was available, so Hamiltonian work ran serially.
+    fn warnSerial(self: *Simulation) void {
+        if (self.warned_serial) return;
+        self.warned_serial = true;
+        std.debug.print("WARNING: no worker thread available, running Hamiltonian work serially (slower)\n", .{});
+    }
+
+    /// Applies the real operator H in MFEM order for spectral-radius estimation.
+    fn applyRealHamiltonian(self: *Simulation, input: []const f64, output: []f64) void {
+        const channel = &self.real_part;
+        @memcpy(channel.state, input);
+        channel.applyStiffness();
+        for (input, channel.kinetic, output, 0..) |value, kinetic, *h_value, i| {
+            h_value.* = self.hamiltonianEntry(i, kinetic, value);
         }
+    }
+
+    /// Estimates the spectral radius of H by power iteration from below.
+    fn estimateSpectralRadius(self: *Simulation) !f64 {
+        const work = try self.gpa.alloc(f64, 2 * self.ndofs);
+        defer self.gpa.free(work);
+        const iterate = work[0..self.ndofs];
+        const image = work[self.ndofs..];
+
+        // Seed with pseudo-random signs so the fastest grid modes are present.
+        var seed: u64 = 0x9E3779B97F4A7C15;
+        for (iterate) |*value| {
+            seed = seed *% 6364136223846793005 +% 1442695040888963407;
+            value.* = if (seed >> 63 == 0) 1.0 else -1.0;
+        }
+
+        // H is self-adjoint in the lumped-mass inner product, so |H v| / |v| in that
+        // norm never exceeds the spectral radius and climbs toward it.
+        var radius: f64 = 0.0;
+        for (0..spectral_radius_iterations) |_| {
+            self.applyRealHamiltonian(iterate, image);
+
+            var norm2: f64 = 0.0;
+            var image_norm2: f64 = 0.0;
+            for (iterate, image, self.mass) |value, h_value, mass| {
+                norm2 += mass * value * value;
+                image_norm2 += mass * h_value * h_value;
+            }
+            if (!(image_norm2 > 0.0) or !std.math.isFinite(image_norm2)) {
+                std.debug.print("ERROR: spectral radius power iteration failed (|H v|^2 = {e})\n", .{image_norm2});
+                return error.SetupFailed;
+            }
+            radius = @sqrt(image_norm2 / norm2);
+
+            const scale = 1.0 / @sqrt(image_norm2);
+            for (iterate, image) |*value, h_value| value.* = h_value * scale;
+        }
+
+        return radius;
     }
 
     /// Saves the currently registered grid functions at one output step.
@@ -671,24 +703,30 @@ export fn Rhs(
 ) c_int {
     _ = tn;
     const simulation: *Simulation = @ptrCast(@alignCast(user_data orelse return -1));
-    const y = a.N_VGetCVec(sunvec_y);
-    const f = a.N_VGetCVec(sunvec_f);
+    const y = a.N_VGetCVec(sunvec_y).data[0..simulation.ndofs];
+    const f = a.N_VGetCVec(sunvec_f).data[0..simulation.ndofs];
 
-    // Bring the MFEM state vectors in sync with ARKODE's complex state.
-    simulation.syncStateVectors(y);
-
-    // d(real(psi))/dt = M^-1 H imag(psi).
-    simulation.applyHamiltonian(simulation.state_imag);
-    simulation.solveMass();
-    for (0..simulation.ndofs) |i| {
-        f.data[i].re = cm.CMFEM_Vector_Get(simulation.solve_vec, @intCast(i));
+    for (simulation.real_part.state, simulation.imag_part.state, y) |*real, *imag, value| {
+        real.* = value.re;
+        imag.* = value.im;
     }
+    var group: std.Io.Group = .init;
+    group.concurrent(simulation.io, Simulation.Channel.applyStiffness, .{&simulation.imag_part}) catch {
+        simulation.warnSerial();
+        simulation.imag_part.applyStiffness();
+    };
+    simulation.real_part.applyStiffness();
+    // Every task has finished when await returns, even if it reports cancelation.
+    group.await(simulation.io) catch {};
 
-    // d(imag(psi))/dt = -M^-1 H real(psi).
-    simulation.applyHamiltonian(simulation.state_real);
-    simulation.solveMass();
-    for (0..simulation.ndofs) |i| {
-        f.data[i].im = -cm.CMFEM_Vector_Get(simulation.solve_vec, @intCast(i));
+    // d(real(psi))/dt = H imag(psi), d(imag(psi))/dt = -H real(psi).
+    const kinetic_imag = simulation.imag_part.kinetic;
+    const kinetic_real = simulation.real_part.kinetic;
+    for (f, y, kinetic_imag, kinetic_real, 0..) |*out, psi, k_imag, k_real, i| {
+        out.* = a.Complex.init(
+            simulation.hamiltonianEntry(i, k_imag, psi.im),
+            -simulation.hamiltonianEntry(i, k_real, psi.re),
+        );
     }
 
     return 0;
@@ -698,26 +736,50 @@ export fn Rhs(
 fn ARKStepStats(arkode_mem: *anyopaque) void {
     var nsteps: c_long = 0;
     var nst_a: c_long = 0;
-    var nfi: c_long = 0;
-    var netfails: c_long = 0;
+    var nfe: c_long = 0;
 
     _ = a.ARKodeGetNumSteps(arkode_mem, &nsteps);
     _ = a.ARKodeGetNumStepAttempts(arkode_mem, &nst_a);
-    _ = a.ARKodeGetNumRhsEvals(arkode_mem, 1, &nfi);
-    _ = a.ARKodeGetNumErrTestFails(arkode_mem, &netfails);
+    _ = a.ARKodeGetNumRhsEvals(arkode_mem, 0, &nfe);
 
     std.debug.print("\nFinal Solver Statistics:\n", .{});
     std.debug.print("    Internal solver steps = {}, (attempted = {})\n", .{ nsteps, nst_a });
-    std.debug.print("    Total implicit RHS evals = {}\n", .{nfi});
-    std.debug.print("    Total number of error test failures = {}\n", .{netfails});
+    std.debug.print("    Total explicit RHS evals = {}\n", .{nfe});
 }
+
+/// Returns the seconds elapsed since start.
+fn elapsedSeconds(io: std.Io, start: std.Io.Timestamp) f64 {
+    return @as(f64, @floatFromInt(start.durationTo(std.Io.Timestamp.now(io, .awake)).toNanoseconds())) / std.time.ns_per_s;
+}
+
+const usage = std.fmt.comptimePrint(
+    \\usage: schrodinger [options]
+    \\  --frames=N                 stop after N of the {d} output intervals
+    \\
+, .{Nt});
 
 /// Runs the full 3D finite-element Schrödinger simulation.
 pub fn main(init: std.process.Init) !void {
-    _ = init.gpa;
+    const run_start = std.Io.Timestamp.now(init.io, .awake);
+
+    // Parse arguments before the slow setup so mistakes are reported immediately.
+    var frames: usize = Nt;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    for (args[@min(1, args.len)..]) |arg| {
+        if (std.mem.startsWith(u8, arg, "--frames=")) {
+            frames = std.fmt.parseInt(usize, arg["--frames=".len..], 10) catch Nt + 1;
+            if (frames > Nt) {
+                std.debug.print("ERROR: --frames needs a whole number from 0 to {d}\n{s}", .{ Nt, usage });
+                return error.InvalidArgument;
+            }
+        } else {
+            std.debug.print("ERROR: unknown argument '{s}'\n{s}", .{ arg, usage });
+            return error.InvalidArgument;
+        }
+    }
 
     // Build FEM data structures and seed ARKODE's state vector.
-    var simulation = try Simulation.init(init.io);
+    var simulation = try Simulation.init(init.io, init.gpa);
     defer simulation.deinit();
 
     var sunctx: a.SUNContext = null;
@@ -731,10 +793,28 @@ pub fn main(init: std.process.Init) !void {
     defer a.N_VDestroy_Complex(sunvec_y);
     try simulation.initializeState(sunvec_y);
 
+    // Size the fixed internal step from the fastest mode of the discrete Hamiltonian.
+    // The stiffest modes scale like 1/h^2, so the step follows the mesh automatically.
+    const dTout = (Tf - T0) / @as(f64, @floatFromInt(Nt));
+    const spectral_radius = try simulation.estimateSpectralRadius();
+    const stable_step = time_step_safety * rk4_imag_stability_limit / spectral_radius;
+    const substeps_needed = @ceil(dTout / stable_step);
+    if (!(substeps_needed <= max_internal_substeps)) {
+        std.debug.print("ERROR: spectral radius {e} needs {e} substeps per output, more than {e}\n", .{ spectral_radius, substeps_needed, max_internal_substeps });
+        return error.SetupFailed;
+    }
+    const internal_substeps = @max(1, @as(usize, @intFromFloat(substeps_needed)));
+    const hfixed = dTout / @as(f64, @floatFromInt(internal_substeps));
+
     // Report the run configuration before configuring the time integrator.
     std.debug.print("\n3D Schrödinger FEM simulation on a unit cube:\n", .{});
-    std.debug.print("    FE space = H1 order {}, true dofs = {}, timesteps = {}\n", .{ fem_order, simulation.ndofs, Nt });
-    std.debug.print("    mesh elements after center refinement = {}\n", .{cm.CMFEM_Mesh_GetNE(simulation.mesh)});
+    std.debug.print("    FE space = H1 order {}, nodes per axis = {}, true dofs = {}, timesteps = {}\n", .{
+        fem_order,
+        nodes_per_axis,
+        simulation.ndofs,
+        Nt,
+    });
+    std.debug.print("    mesh elements = {}\n", .{cm.CMFEM_Mesh_GetNE(simulation.mesh)});
     std.debug.print("    packet radius = {d:.3}, center = ({d:.3}, {d:.3}, {d:.3})\n", .{
         packet_radius,
         packet_x0,
@@ -747,22 +827,46 @@ pub fn main(init: std.process.Init) !void {
         packet_kz,
     });
     std.debug.print("    initial packet phase = exp(i k.x), continuum free-packet x velocity ~= {d:.3}\n", .{packet_group_velocity_x});
-    std.debug.print("    potential: V(x,y,z) = -k/r^2, center = ({d:.3}, {d:.3}, {d:.3})\n", .{
+    std.debug.print("    potential: V(x,y,z) = -g/sqrt(r^2 + a^2), center = ({d:.3}, {d:.3}, {d:.3})\n", .{
         potential_center_x,
         potential_center_y,
         potential_center_z,
     });
-    std.debug.print("    k = {e:.6}, V(r=0.25) = {e:.6}, V(r<=r_clamp) = {e:.6}, r_clamp = {e:.6}\n", .{
-        potential_k,
-        -potential_k / (potential_reference_radius * potential_reference_radius),
+    std.debug.print("    g = {e:.6}, a = {e:.6}, V(r=0.25) = {e:.6}, V(r=0) = {e:.6}\n", .{
+        potential_strength,
+        potential_core_radius,
+        -potential_strength / @sqrt(potential_reference_radius * potential_reference_radius + potential_core_radius2),
         -center_potential_abs,
-        singularity_radius,
     });
-    std.debug.print("    ARKODE method = implicit midpoint (DIRK), reltol = {e}, abstol = {e}\n", .{ reltol, abstol });
-    std.debug.print("    internal fixed substeps per output step = {}\n", .{internal_substeps});
+    std.debug.print("    Bohr radius 1/g = {e:.3}, softening a = {d:.2} node spacings\n", .{
+        bohr_radius,
+        potential_core_radius / node_spacing,
+    });
+    std.debug.print("    nodes per wavelength: incident packet = {d:.2}, potential center = {d:.2}\n", .{
+        packet_nodes_per_wavelength,
+        core_nodes_per_wavelength,
+    });
+    if (stopBandInPacketSpectrum()) |band| {
+        std.debug.print("    WARNING: element stop band at k = {d:.1} lies inside the packet spectrum [{d:.1}, {d:.1}], change elements_per_axis\n", .{
+            band,
+            packet_wavenumber - packet_wavenumber_halfwidth,
+            packet_wavenumber + packet_wavenumber_halfwidth,
+        });
+    }
+    if (packet_nodes_per_wavelength < min_nodes_per_wavelength) {
+        std.debug.print("    WARNING: incident packet has fewer than {d:.1} nodes per wavelength, expect mesh artifacts\n", .{min_nodes_per_wavelength});
+    } else if (core_nodes_per_wavelength < min_nodes_per_wavelength) {
+        // Only a small ball around the nucleus is affected, which limits the damage to large deflections.
+        std.debug.print("    note: fewer than {d:.1} nodes per wavelength within r < {d:.4} of the potential center, wide-angle scattering is approximate\n", .{
+            min_nodes_per_wavelength,
+            underResolvedCoreRadius(),
+        });
+    }
+    std.debug.print("    ARKODE method = explicit classical RK4 (ERK), spectral radius of H ~= {e:.4}\n", .{spectral_radius});
+    std.debug.print("    internal fixed substeps per output step = {}, step = {e:.4}\n", .{ internal_substeps, hfixed });
 
-    // Configure ARKODE for fixed-step implicit midpoint evolution.
-    var arkode_mem: ?*anyopaque = a.ARKStepCreate(null, Rhs, T0, sunvec_y, sunctx) orelse {
+    // Configure ARKODE for fixed-step explicit evolution.
+    var arkode_mem: ?*anyopaque = a.ARKStepCreate(Rhs, null, T0, sunvec_y, sunctx) orelse {
         std.debug.print("ERROR: ARKStepCreate failed\n", .{});
         return error.SetupFailed;
     };
@@ -772,40 +876,21 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("ERROR: ARKodeSetUserData failed\n", .{});
         return error.SetupFailed;
     }
-    if (a.ARKStepSetTableNum(arkode_mem.?, a.ARKODE_IMPLICIT_MIDPOINT_1_2, a.ARKODE_ERK_NONE) != 0) {
+    if (a.ARKStepSetTableNum(arkode_mem.?, arkode_dirk_none, a.ARKODE_KUTTA_RK4a_4_4) != 0) {
         std.debug.print("ERROR: ARKStepSetTableNum failed\n", .{});
         return error.SetupFailed;
     }
-
-    const nls = a.SUNNonlinSol_FixedPoint(sunvec_y, 0, sunctx);
-    if (nls == null) {
-        std.debug.print("ERROR: SUNNonlinSol_FixedPoint failed\n", .{});
-        return error.SetupFailed;
-    }
-    defer _ = a.SUNNonlinSolFree(nls);
-
-    if (a.ARKodeSetNonlinearSolver(arkode_mem.?, nls) != 0) {
-        std.debug.print("ERROR: ARKodeSetNonlinearSolver failed\n", .{});
-        return error.SetupFailed;
-    }
-    if (a.ARKodeSStolerances(arkode_mem.?, reltol, abstol) != 0) {
-        std.debug.print("ERROR: ARKodeSStolerances failed\n", .{});
-        return error.SetupFailed;
-    }
-    if (a.ARKodeSetMaxNonlinIters(arkode_mem.?, 20) != 0) {
-        std.debug.print("ERROR: ARKodeSetMaxNonlinIters failed\n", .{});
+    if (a.ARKodeSetMaxNumSteps(arkode_mem.?, @intCast(2 * internal_substeps + 16)) != 0) {
+        std.debug.print("ERROR: ARKodeSetMaxNumSteps failed\n", .{});
         return error.SetupFailed;
     }
 
-    // Set a fixed internal step size and the first requested output time.
+    // Set the fixed internal step size.
     var tcur: f64 = T0;
-    const dTout = (Tf - T0) / @as(f64, @floatFromInt(Nt));
-    const hfixed = dTout / @as(f64, @floatFromInt(internal_substeps));
     if (a.ARKodeSetFixedStep(arkode_mem.?, hfixed) != 0) {
         std.debug.print("ERROR: ARKodeSetFixedStep failed\n", .{});
         return error.SetupFailed;
     }
-    var tout = T0 + dTout;
 
     const y = a.N_VGetCVec(sunvec_y);
     var diagnostics = simulation.computeDiagnostics(y);
@@ -827,15 +912,30 @@ pub fn main(init: std.process.Init) !void {
     });
     simulation.save(0, tcur);
 
+    var stepping_seconds: f64 = 0;
+    var diagnostic_seconds: f64 = 0;
+    var saving_seconds: f64 = 0;
     // Advance one output interval at a time, saving diagnostics after each interval.
-    for (1..Nt + 1) |step| {
+    for (1..frames + 1) |step| {
+        // Computing each output time directly avoids accumulated rounding, and the stop
+        // time makes ARKODE end exactly on it instead of stepping past and interpolating
+        // back. ARKODE clears the stop time once reached, so it is set every interval.
+        const tout = if (step == Nt) Tf else T0 + @as(f64, @floatFromInt(step)) * dTout;
+        if (a.ARKodeSetStopTime(arkode_mem.?, tout) != 0) {
+            std.debug.print("ERROR: ARKodeSetStopTime failed\n", .{});
+            return error.EvolveFailed;
+        }
+        const step_start = std.Io.Timestamp.now(init.io, .awake);
         const ierr = a.ARKodeEvolve(arkode_mem.?, tout, sunvec_y, &tcur, a.ARK_NORMAL);
         if (ierr < 0) {
             std.debug.print("ERROR: ARKodeEvolve failed, ierr = {}\n", .{ierr});
             return error.EvolveFailed;
         }
 
+        stepping_seconds += elapsedSeconds(init.io, step_start);
+        const diagnostic_start = std.Io.Timestamp.now(init.io, .awake);
         diagnostics = simulation.computeDiagnostics(y);
+        diagnostic_seconds += elapsedSeconds(init.io, diagnostic_start);
         std.debug.print(" {:>4}  {d:.6}  {d:.10}  {d:.6}  {d:.6}  {d:.6}  {d:.6}  {d:.6}  {d:.6}  {d:.6}\n", .{
             step,
             tcur,
@@ -848,13 +948,23 @@ pub fn main(init: std.process.Init) !void {
             diagnostics.sigma_z,
             diagnostics.peak_amp,
         });
+
+        // An explicit step beyond the stability limit shows up as a runaway norm.
+        if (!(@abs(diagnostics.norm - 1.0) < 0.5)) {
+            std.debug.print("ERROR: norm left [0.5, 1.5], time integration is unstable\n", .{});
+            return error.EvolveFailed;
+        }
+
+        const save_start = std.Io.Timestamp.now(init.io, .awake);
         simulation.save(step, tcur);
-        tout = @min(tout + dTout, Tf);
+        saving_seconds += elapsedSeconds(init.io, save_start);
     }
 
+    std.debug.print("Timing: stepping {d:.3}s, diagnostics {d:.3}s, saving {d:.3}s, total {d:.3}s\n", .{ stepping_seconds, diagnostic_seconds, saving_seconds, elapsedSeconds(init.io, run_start) });
     // Close with final solver counters and packet diagnostics.
     std.debug.print("-----------------------------------------------------------------------------------------------------------------\n", .{});
     ARKStepStats(arkode_mem.?);
+    std.debug.print("    Expected steps = {} ({} outputs x {} substeps)\n", .{ frames * internal_substeps, frames, internal_substeps });
     std.debug.print("Wrote ParaView output under schrodinger3d/\n", .{});
     std.debug.print("Final packet center: ({d:.6}, {d:.6}, {d:.6}), norm = {d:.6}\n\n", .{
         diagnostics.x_mean,
