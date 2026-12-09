@@ -2,6 +2,9 @@ const std = @import("std");
 
 const a = @import("arkode-zig");
 const cm = @import("cmfem");
+const vtu = @import("vtu_writer");
+const Grid = @import("spectral.zig").Grid(@intCast(fem_order), elements_per_axis << base_uniform_refs);
+const Backend = enum { cpu, gpu, stencil };
 
 const Nt: usize = 100;
 const T0: f64 = 0.0;
@@ -28,6 +31,11 @@ const min_nodes_per_wavelength: f64 = 5.0;
 const domain_x: f64 = 1.0;
 const domain_y: f64 = 1.0;
 const domain_z: f64 = 1.0;
+comptime {
+    if (domain_x != 1.0 or domain_y != 1.0 or domain_z != 1.0) {
+        @compileError("spectral.Grid, the diagnostics and the .vtr output assume the unit cube");
+    }
+}
 const two_pi: f64 = 2.0 * std.math.pi;
 // Upper bound on fixed RK4 substeps per output interval, far above the 11 the current mesh needs.
 const max_internal_substeps: f64 = 1.0e6;
@@ -269,7 +277,7 @@ fn buildStiffnessOperator(fes: *cm.CMFEM_FiniteElementSpace) !*cm.CMFEM_Bilinear
 
     // Partial assembly keeps only quadrature-point data, so high-order elements stay cheap.
     cm.CMFEM_BilinearForm_SetAssemblyLevelPartial(form);
-    cm.CMFEM_BilinearForm_AddDomainIntegratorDi(form);
+    cm.CMFEM_BilinearForm_AddDomainIntegratorDiGl(form);
     cm.CMFEM_BilinearForm_Assemble(form);
     return form;
 }
@@ -313,12 +321,25 @@ const Simulation = struct {
     x_coord: []f64,
     y_coord: []f64,
     z_coord: []f64,
-    prob_gf: *cm.CMFEM_GridFunction,
-    prob: []f64,
+    prob: []f64, // |psi|^2 in grid order
     io: std.Io,
-    paraview: *cm.CMFEM_ParaViewDataCollection,
+    grid: Grid = undefined,
+    permutation: []usize = &.{}, // MFEM index -> grid index
+    grid_potential: []f64 = &.{},
+    grid_mass: []f64 = &.{},
+    backend: Backend = .cpu,
+    gpu_potential: a.N_Vector = null,
+    gpu_coefficients: a.N_Vector = null,
+    gpu_density: a.N_Vector = null,
+    h_kernel: a.N_VulkanKernel = null,
+    density_kernel: a.N_VulkanKernel = null,
+    output_enabled: bool = true,
+    all_fields: bool = false,
     warned_serial: bool = false,
     ndofs: usize,
+
+    /// Workgroups for the grid kernels: 64-wide rows in x, one group per (y, z) pair.
+    const gpu_groups = [_]u32{ (Grid.n + 63) / 64, Grid.n, Grid.n };
 
     /// Stiffness operator plus input/output buffers for one component of psi.
     const Channel = struct {
@@ -464,19 +485,9 @@ const Simulation = struct {
         cm.CMFEM_GridFunction_ProjectCoefficientFc(nodal_gf, z_coef);
         @memcpy(z_coord, nodal);
 
-        const prob_gf = cm.CMFEM_GridFunction_New(fes) orelse return error.SetupFailed;
-        errdefer cm.CMFEM_GridFunction_Delete(prob_gf);
+        const prob = try gpa.alloc(f64, ndofs);
+        errdefer gpa.free(prob);
         setup_timer.print("state storage");
-
-        // Only the probability density is written; psi itself and the static
-        // potential would triple the size of every frame.
-        // One level of detail per polynomial degree writes each element's nodes exactly once.
-        const paraview = cm.CMFEM_ParaViewDataCollection_New("schrodinger3d", mesh) orelse return error.SetupFailed;
-        errdefer cm.CMFEM_ParaViewDataCollection_Delete(paraview);
-        cm.CMFEM_ParaViewDataCollection_SetLevelsOfDetail(paraview, fem_order);
-        cm.CMFEM_ParaViewDataCollection_SetDataFormatBinary(paraview);
-        cm.CMFEM_ParaViewDataCollection_SetHighOrderOutput(paraview, 1);
-        cm.CMFEM_ParaViewDataCollection_RegisterFieldGf(paraview, "probability_density", prob_gf);
 
         return .{
             .gpa = gpa,
@@ -492,9 +503,7 @@ const Simulation = struct {
             .x_coord = x_coord,
             .y_coord = y_coord,
             .z_coord = z_coord,
-            .prob_gf = prob_gf,
-            .prob = gridFunctionData(prob_gf),
-            .paraview = paraview,
+            .prob = prob,
             .io = io,
             .ndofs = ndofs,
         };
@@ -502,8 +511,15 @@ const Simulation = struct {
 
     /// Releases the MFEM and output resources owned by the simulation.
     fn deinit(self: *Simulation) void {
-        cm.CMFEM_ParaViewDataCollection_Delete(self.paraview);
-        cm.CMFEM_GridFunction_Delete(self.prob_gf);
+        a.N_VKernelDestroy_Vulkan(self.density_kernel);
+        a.N_VKernelDestroy_Vulkan(self.h_kernel);
+        a.N_VDestroy(self.gpu_density);
+        a.N_VDestroy(self.gpu_coefficients);
+        a.N_VDestroy(self.gpu_potential);
+        self.gpa.free(self.grid_mass);
+        self.gpa.free(self.grid_potential);
+        self.gpa.free(self.permutation);
+        self.gpa.free(self.prob);
         self.gpa.free(self.z_coord);
         self.gpa.free(self.y_coord);
         self.gpa.free(self.x_coord);
@@ -541,88 +557,190 @@ const Simulation = struct {
         }
         const scale = if (norm2 > 0.0) 1.0 / @sqrt(norm2) else 1.0;
 
-        // Pack into SUNDIALS complex storage.
-        const y = a.N_VGetCVec(sunvec_y).data[0..self.ndofs];
-        for (y, real_values, imag_values) |*entry, re, im| {
-            entry.* = a.Complex.init(scale * re, scale * im);
+        const y = self.hostState(sunvec_y);
+        for (self.permutation, real_values, imag_values) |j, re, im| {
+            y[j] = scale * re;
+            y[self.ndofs + j] = scale * im;
+        }
+        if (self.backend == .gpu) a.N_VCopyToDevice_Vulkan(sunvec_y);
+    }
+
+    fn hostState(self: *Simulation, vector: a.N_Vector) []f64 {
+        const ptr = if (self.backend == .gpu) a.N_VGetHostArrayPointer_Vulkan(vector) else a.N_VGetArrayPointer(vector);
+        return ptr[0 .. 2 * self.ndofs];
+    }
+
+    fn configure(self: *Simulation, backend: Backend, sunctx: a.SUNContext) !void {
+        self.backend = backend;
+        self.grid = Grid.init();
+        if (self.ndofs != Grid.count) return error.InvalidGrid;
+        self.permutation = try self.gpa.alloc(usize, self.ndofs);
+        self.grid_potential = try self.gpa.alloc(f64, self.ndofs);
+        self.grid_mass = try self.gpa.alloc(f64, self.ndofs);
+        const seen = try self.gpa.alloc(bool, self.ndofs);
+        defer self.gpa.free(seen);
+        @memset(seen, false);
+        for (self.x_coord, self.y_coord, self.z_coord, 0..) |x, y, z, i| {
+            const j = try self.grid.axisIndex(x) + Grid.n * ((try self.grid.axisIndex(y)) + Grid.n * (try self.grid.axisIndex(z)));
+            if (seen[j]) return error.NonBijectivePermutation;
+            seen[j] = true;
+            self.permutation[i] = j;
+            self.grid_potential[j] = self.potential[i];
+            self.grid_mass[j] = self.mass[i];
+        }
+        var max_row_sum: f64 = 0;
+        for (0..@as(usize, @intCast(fem_order))) |t| {
+            var sum: f64 = 0;
+            for (self.grid.coefficients[t * Grid.width ..][0..Grid.width]) |c| sum += c;
+            max_row_sum = @max(max_row_sum, @abs(sum));
+        }
+        if (max_row_sum > 1e-8) return error.InvalidStencil;
+        std.debug.print("    grid permutation is bijective; max stiffness row sum = {e:.3}\n", .{max_row_sum});
+        std.debug.print("    backend = {s}\n", .{@tagName(backend)});
+        if (backend == .cpu) return;
+        if (backend == .gpu) {
+            self.setupGpu(sunctx) catch |err| {
+                std.debug.print("ERROR: Vulkan setup failed ({s})\n", .{@errorName(err)});
+                return err;
+            };
+        }
+        try self.checkOperator(sunctx);
+    }
+
+    /// Uploads the potential and stencil coefficients and creates the GPU kernels.
+    fn setupGpu(self: *Simulation, sunctx: a.SUNContext) !void {
+        self.gpu_potential = a.N_VNew_Vulkan(@intCast(self.ndofs), sunctx) orelse return error.SetupFailed;
+        self.gpu_coefficients = a.N_VNew_Vulkan(@intCast(self.grid.coefficients.len), sunctx) orelse return error.SetupFailed;
+        self.gpu_density = a.N_VNew_Vulkan(@intCast(self.ndofs), sunctx) orelse return error.SetupFailed;
+        @memcpy(a.N_VGetHostArrayPointer_Vulkan(self.gpu_potential)[0..self.ndofs], self.grid_potential);
+        @memcpy(a.N_VGetHostArrayPointer_Vulkan(self.gpu_coefficients)[0..self.grid.coefficients.len], &self.grid.coefficients);
+        a.N_VCopyToDevice_Vulkan(self.gpu_potential);
+        a.N_VCopyToDevice_Vulkan(self.gpu_coefficients);
+        const h_bytes align(4) = @embedFile("hamiltonian").*;
+        const d_bytes align(4) = @embedFile("density").*;
+        self.h_kernel = a.N_VKernelCreate_Vulkan(@ptrCast(&h_bytes), h_bytes.len / 4) orelse return error.SetupFailed;
+        self.density_kernel = a.N_VKernelCreate_Vulkan(@ptrCast(&d_bytes), d_bytes.len / 4) orelse return error.SetupFailed;
+    }
+
+    fn applyGpu(self: *Simulation, input: a.N_Vector, output: a.N_Vector) !void {
+        var bindings = [_]a.N_Vector{ input, self.gpu_potential, self.gpu_coefficients, output };
+        const push = [_]u32{ Grid.n, @intCast(fem_order) };
+        if (a.N_VKernelRun_Vulkan(self.h_kernel, bindings.len, &bindings, &gpu_groups, &push, @sizeOf(@TypeOf(push)), 8) != 0) return error.KernelFailed;
+    }
+
+    fn applyCpu(self: *Simulation, y: []const f64, f: []f64) void {
+        if (self.backend == .stencil) self.applyStencil(y, f) else self.applyMfem(y, f);
+    }
+
+    fn applyStencil(self: *Simulation, y: []const f64, f: []f64) void {
+        const imag_parallel = self.grid.apply(self.io, y[self.ndofs..], self.grid_potential, f[0..self.ndofs]);
+        const real_parallel = self.grid.apply(self.io, y[0..self.ndofs], self.grid_potential, f[self.ndofs..]);
+        if (!imag_parallel or !real_parallel) self.warnSerial();
+        for (f[self.ndofs..]) |*value| value.* = -value.*;
+    }
+
+    fn applyMfem(self: *Simulation, y: []const f64, f: []f64) void {
+        for (self.permutation, 0..) |j, i| {
+            self.real_part.state[i] = y[j];
+            self.imag_part.state[i] = y[self.ndofs + j];
+        }
+        var group: std.Io.Group = .init;
+        group.concurrent(self.io, Channel.applyStiffness, .{&self.imag_part}) catch {
+            self.warnSerial();
+            self.imag_part.applyStiffness();
+        };
+        self.real_part.applyStiffness();
+        // Every task has finished when await returns, even if it reports cancelation.
+        group.await(self.io) catch {};
+        for (self.permutation, 0..) |j, i| {
+            f[j] = self.hamiltonianEntry(i, self.imag_part.kinetic[i], y[self.ndofs + j]);
+            f[self.ndofs + j] = -self.hamiltonianEntry(i, self.real_part.kinetic[i], y[j]);
         }
     }
 
-    /// Writes |psi|^2 into the output field and returns the peak |psi|.
-    fn updateProbabilityDensity(self: *Simulation, y: []const a.Complex) f64 {
-        var peak_prob: f64 = 0.0;
-        for (self.prob, y) |*prob, entry| {
-            prob.* = entry.re * entry.re + entry.im * entry.im;
-            peak_prob = @max(peak_prob, prob.*);
+    /// Compares the GPU or host stencil with MFEM's collocated operator on a random vector.
+    fn checkOperator(self: *Simulation, sunctx: a.SUNContext) !void {
+        const len = 2 * self.ndofs;
+        const input = (if (self.backend == .gpu) a.N_VNew_Vulkan(@intCast(len), sunctx) else a.N_VNew_Serial(@intCast(len), sunctx)) orelse return error.SetupFailed;
+        defer a.N_VDestroy(input);
+        const output = a.N_VClone(input) orelse return error.SetupFailed;
+        defer a.N_VDestroy(output);
+        const y = self.hostState(input);
+        var seed: u64 = 0x9E3779B97F4A7C15;
+        for (y) |*value| {
+            seed = seed *% 6364136223846793005 +% 1442695040888963407;
+            value.* = @as(f64, @floatFromInt(seed >> 11)) * 0x1p-53 - 0.5;
         }
+        if (self.backend == .gpu) {
+            a.N_VCopyToDevice_Vulkan(input);
+            try self.applyGpu(input, output);
+            a.N_VCopyFromDevice_Vulkan(output);
+        } else {
+            self.applyStencil(y, self.hostState(output));
+        }
+        const reference = try self.gpa.alloc(f64, y.len);
+        defer self.gpa.free(reference);
+        self.applyMfem(y, reference);
+        var max_error: f64 = 0;
+        var max_reference: f64 = 0;
+        for (self.hostState(output), reference) |actual, expected| {
+            max_error = @max(max_error, @abs(actual - expected));
+            max_reference = @max(max_reference, @abs(expected));
+        }
+        const relative = max_error / max_reference;
+        std.debug.print("    {s} / MFEM collocated operator relative error = {e:.3}\n", .{ @tagName(self.backend), relative });
+        if (!(relative < 1e-10)) return error.OperatorMismatch;
+    }
+
+    /// Writes |psi|^2 into prob, in grid order, and returns the peak |psi|.
+    fn updateProbabilityDensity(self: *Simulation, state: a.N_Vector) !f64 {
+        if (self.backend == .gpu) {
+            var bindings = [_]a.N_Vector{ state, self.gpu_density };
+            const push: u32 = Grid.n;
+            if (a.N_VKernelRun_Vulkan(self.density_kernel, 2, &bindings, &gpu_groups, &push, @sizeOf(u32), 2) != 0) return error.KernelFailed;
+            a.N_VCopyFromDevice_Vulkan(self.gpu_density);
+            @memcpy(self.prob, a.N_VGetHostArrayPointer_Vulkan(self.gpu_density)[0..self.ndofs]);
+        } else {
+            const y = self.hostState(state);
+            for (self.prob, y[0..self.ndofs], y[self.ndofs..]) |*prob, re, im| prob.* = sqr(re) + sqr(im);
+        }
+        var peak_prob: f64 = 0.0;
+        for (self.prob) |prob| peak_prob = @max(peak_prob, prob);
         return @sqrt(peak_prob);
     }
 
     /// Computes norm, position moments, widths, and peak amplitude diagnostics.
-    fn computeDiagnostics(self: *Simulation, cvec: *const a.CVec) Diagnostics {
-        const y = cvec.data[0..self.ndofs];
-        const peak_amp = self.updateProbabilityDensity(y);
+    fn computeDiagnostics(self: *Simulation, state: a.N_Vector) !Diagnostics {
+        const peak_amp = try self.updateProbabilityDensity(state);
 
-        var norm: f64 = 0.0;
-        var sum_x_sin: f64 = 0.0;
-        var sum_x_cos: f64 = 0.0;
-        var sum_y_sin: f64 = 0.0;
-        var sum_y_cos: f64 = 0.0;
-        var sum_z_sin: f64 = 0.0;
-        var sum_z_cos: f64 = 0.0;
-
-        // Accumulate lumped-mass weighted circular coordinate moments.
-        for (self.mass, self.prob, self.x_coord, self.y_coord, self.z_coord) |mass, prob, x, y_coord, z| {
-            const weighted_prob = mass * prob;
-            norm += weighted_prob;
-            const x_angle = two_pi * x / domain_x;
-            const y_angle = two_pi * y_coord / domain_y;
-            const z_angle = two_pi * z / domain_z;
-            sum_x_sin += @sin(x_angle) * weighted_prob;
-            sum_x_cos += @cos(x_angle) * weighted_prob;
-            sum_y_sin += @sin(y_angle) * weighted_prob;
-            sum_y_cos += @cos(y_angle) * weighted_prob;
-            sum_z_sin += @sin(z_angle) * weighted_prob;
-            sum_z_cos += @cos(z_angle) * weighted_prob;
-        }
-
-        if (norm <= 0.0) {
-            return .{
-                .norm = 0.0,
-                .x_mean = 0.0,
-                .y_mean = 0.0,
-                .z_mean = 0.0,
-                .sigma_x = 0.0,
-                .sigma_y = 0.0,
-                .sigma_z = 0.0,
-                .peak_amp = peak_amp,
-            };
-        }
-
-        const x_mean = circularMeanCoord(sum_x_sin, sum_x_cos, domain_x);
-        const y_mean = circularMeanCoord(sum_y_sin, sum_y_cos, domain_y);
-        const z_mean = circularMeanCoord(sum_z_sin, sum_z_cos, domain_z);
-
-        var sum_dx2: f64 = 0.0;
-        var sum_dy2: f64 = 0.0;
-        var sum_dz2: f64 = 0.0;
-        for (self.mass, self.prob, self.x_coord, self.y_coord, self.z_coord) |mass, prob, x, y_coord, z| {
-            const weighted_prob = mass * prob;
-            sum_dx2 += sqr(periodicOffset(x, x_mean, domain_x)) * weighted_prob;
-            sum_dy2 += sqr(periodicOffset(y_coord, y_mean, domain_y)) * weighted_prob;
-            sum_dz2 += sqr(periodicOffset(z, z_mean, domain_z)) * weighted_prob;
-        }
-
-        return .{
-            .norm = norm,
-            .x_mean = x_mean,
-            .y_mean = y_mean,
-            .z_mean = z_mean,
-            .sigma_x = @sqrt(sum_dx2 / norm),
-            .sigma_y = @sqrt(sum_dy2 / norm),
-            .sigma_z = @sqrt(sum_dz2 / norm),
-            .peak_amp = peak_amp,
+        var norm: f64 = 0;
+        var marginal: [3][Grid.n]f64 = @splat(@splat(0));
+        var j: usize = 0;
+        for (0..Grid.n) |z| for (0..Grid.n) |y| for (0..Grid.n) |x| {
+            const weighted = self.grid_mass[j] * self.prob[j];
+            norm += weighted;
+            marginal[0][x] += weighted;
+            marginal[1][y] += weighted;
+            marginal[2][z] += weighted;
+            j += 1;
         };
+        var means: [3]f64 = @splat(0);
+        var widths: [3]f64 = @splat(0);
+        if (norm > 0) {
+            for (&marginal, 0..) |*axis, d| {
+                var sine: f64 = 0;
+                var cosine: f64 = 0;
+                for (axis, self.grid.coordinates[0..Grid.n]) |weighted, x| {
+                    sine += @sin(two_pi * x) * weighted;
+                    cosine += @cos(two_pi * x) * weighted;
+                }
+                means[d] = circularMeanCoord(sine, cosine, 1);
+                var variance: f64 = 0;
+                for (axis, self.grid.coordinates[0..Grid.n]) |weighted, x| variance += sqr(periodicOffset(x, means[d], 1)) * weighted;
+                widths[d] = @sqrt(variance / norm);
+            }
+        }
+        return .{ .norm = norm, .x_mean = means[0], .y_mean = means[1], .z_mean = means[2], .sigma_x = widths[0], .sigma_y = widths[1], .sigma_z = widths[2], .peak_amp = peak_amp };
     }
 
     /// Returns entry i of H psi = M^-1 (0.5 K psi) + V psi, given (K psi)_i.
@@ -637,13 +755,16 @@ const Simulation = struct {
         std.debug.print("WARNING: no worker thread available, running Hamiltonian work serially (slower)\n", .{});
     }
 
-    /// Applies the real operator H in MFEM order for spectral-radius estimation.
+    /// Applies the real operator H to a vector in grid order: MFEM's operator for the cpu
+    /// backend, otherwise the host stencil, which checkOperator has matched to MFEM.
     fn applyRealHamiltonian(self: *Simulation, input: []const f64, output: []f64) void {
-        const channel = &self.real_part;
-        @memcpy(channel.state, input);
-        channel.applyStiffness();
-        for (input, channel.kinetic, output, 0..) |value, kinetic, *h_value, i| {
-            h_value.* = self.hamiltonianEntry(i, kinetic, value);
+        if (self.backend == .cpu) {
+            const channel = &self.real_part;
+            for (self.permutation, 0..) |j, i| channel.state[i] = input[j];
+            channel.applyStiffness();
+            for (self.permutation, 0..) |j, i| output[j] = self.hamiltonianEntry(i, channel.kinetic[i], input[j]);
+        } else if (!self.grid.apply(self.io, input, self.grid_potential, output)) {
+            self.warnSerial();
         }
     }
 
@@ -654,11 +775,12 @@ const Simulation = struct {
         const iterate = work[0..self.ndofs];
         const image = work[self.ndofs..];
 
-        // Seed with pseudo-random signs so the fastest grid modes are present.
+        // Seed with pseudo-random signs so the fastest grid modes are present. The signs
+        // are drawn in MFEM order, so every backend starts from the same vector.
         var seed: u64 = 0x9E3779B97F4A7C15;
-        for (iterate) |*value| {
+        for (self.permutation) |j| {
             seed = seed *% 6364136223846793005 +% 1442695040888963407;
-            value.* = if (seed >> 63 == 0) 1.0 else -1.0;
+            iterate[j] = if (seed >> 63 == 0) 1.0 else -1.0;
         }
 
         // H is self-adjoint in the lumped-mass inner product, so |H v| / |v| in that
@@ -669,7 +791,7 @@ const Simulation = struct {
 
             var norm2: f64 = 0.0;
             var image_norm2: f64 = 0.0;
-            for (iterate, image, self.mass) |value, h_value, mass| {
+            for (iterate, image, self.grid_mass) |value, h_value, mass| {
                 norm2 += mass * value * value;
                 image_norm2 += mass * h_value * h_value;
             }
@@ -686,13 +808,63 @@ const Simulation = struct {
         return radius;
     }
 
-    /// Saves the currently registered grid functions at one output step.
-    fn save(self: *Simulation, step: usize, time: f64) void {
-        cm.CMFEM_ParaViewDataCollection_SetCycle(self.paraview, @intCast(step));
-        cm.CMFEM_ParaViewDataCollection_SetTime(self.paraview, time);
-        cm.CMFEM_ParaViewDataCollection_Save(self.paraview);
+    /// Writes a closed periodic box and publishes a complete collection after each frame.
+    /// The density comes from the last computeDiagnostics; the other fields from state.
+    fn save(self: *Simulation, step: usize, time: f64, state: a.N_Vector) !void {
+        if (!self.output_enabled) return;
+        const names = [_][]const u8{ "probability_density", "psi_real", "psi_imag", "potential" };
+        const field_count: usize = if (self.all_fields) names.len else 1;
+        const points = (Grid.n + 1) * (Grid.n + 1) * (Grid.n + 1);
+        const values = try self.gpa.alloc(f32, field_count * points);
+        defer self.gpa.free(values);
+        var arrays: [names.len]vtu.DataArray = undefined;
+        for (arrays[0..field_count], names[0..field_count], 0..) |*array, name, k| {
+            array.* = .{ .name = name, .values = .{ .float32 = values[k * points ..][0..points] } };
+        }
+        closePeriodicBox(values[0..points], self.prob);
+        if (self.all_fields) {
+            if (self.backend == .gpu) a.N_VCopyFromDevice_Vulkan(state);
+            const y = self.hostState(state);
+            closePeriodicBox(values[points..][0..points], y[0..self.ndofs]);
+            closePeriodicBox(values[2 * points ..][0..points], y[self.ndofs..]);
+            closePeriodicBox(values[3 * points ..][0..points], self.grid_potential);
+        }
+        try std.Io.Dir.cwd().createDirPath(self.io, "schrodinger3d");
+        var path_buffer: [128]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buffer, "schrodinger3d/frame{d:0>4}.vtr", .{step});
+        var tmp_path_buffer: [128]u8 = undefined;
+        const tmp_path = try std.fmt.bufPrint(&tmp_path_buffer, "{s}.tmp", .{path});
+        // Write under a temporary name and rename, so a collection listing this frame
+        // (including one left by an earlier run) never sees a partly written file.
+        {
+            errdefer std.Io.Dir.cwd().deleteFile(self.io, tmp_path) catch {};
+            try vtu.writeVtr(self.gpa, self.io, tmp_path, .{ .x = &self.grid.coordinates, .y = &self.grid.coordinates, .z = &self.grid.coordinates }, arrays[0..field_count], .rawbinary);
+        }
+        try std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), path, self.io);
+        const pvd = try std.Io.Dir.cwd().createFile(self.io, "schrodinger3d/schrodinger3d.pvd.tmp", .{});
+        defer pvd.close(self.io);
+        var buffer: [16384]u8 = undefined;
+        var writer = pvd.writerStreaming(self.io, &buffer);
+        const w = &writer.interface;
+        try w.writeAll("<?xml version=\"1.0\"?>\n<VTKFile type=\"Collection\" version=\"0.1\" byte_order=\"LittleEndian\">\n<Collection>\n");
+        for (0..step + 1) |i| {
+            const t = if (i == step) time else T0 + @as(f64, @floatFromInt(i)) * (Tf - T0) / Nt;
+            try w.print("<DataSet timestep=\"{d}\" group=\"\" part=\"0\" file=\"frame{d:0>4}.vtr\"/>\n", .{ t, i });
+        }
+        try w.writeAll("</Collection>\n</VTKFile>\n");
+        try w.flush();
+        try std.Io.Dir.cwd().rename("schrodinger3d/schrodinger3d.pvd.tmp", std.Io.Dir.cwd(), "schrodinger3d/schrodinger3d.pvd", self.io);
     }
 };
+
+/// Copies a grid-order field onto the (n+1)^3 output points, repeating the periodic faces at 1.
+fn closePeriodicBox(out: []f32, field: []const f64) void {
+    const n = Grid.n;
+    const size = n + 1;
+    for (0..size) |z| for (0..size) |y| for (0..size) |x| {
+        out[x + size * (y + size * z)] = @floatCast(field[x % n + n * (y % n + n * (z % n))]);
+    };
+}
 
 /// ARKODE RHS callback for the split real/imaginary Schrödinger system.
 export fn Rhs(
@@ -703,30 +875,10 @@ export fn Rhs(
 ) c_int {
     _ = tn;
     const simulation: *Simulation = @ptrCast(@alignCast(user_data orelse return -1));
-    const y = a.N_VGetCVec(sunvec_y).data[0..simulation.ndofs];
-    const f = a.N_VGetCVec(sunvec_f).data[0..simulation.ndofs];
-
-    for (simulation.real_part.state, simulation.imag_part.state, y) |*real, *imag, value| {
-        real.* = value.re;
-        imag.* = value.im;
-    }
-    var group: std.Io.Group = .init;
-    group.concurrent(simulation.io, Simulation.Channel.applyStiffness, .{&simulation.imag_part}) catch {
-        simulation.warnSerial();
-        simulation.imag_part.applyStiffness();
-    };
-    simulation.real_part.applyStiffness();
-    // Every task has finished when await returns, even if it reports cancelation.
-    group.await(simulation.io) catch {};
-
-    // d(real(psi))/dt = H imag(psi), d(imag(psi))/dt = -H real(psi).
-    const kinetic_imag = simulation.imag_part.kinetic;
-    const kinetic_real = simulation.real_part.kinetic;
-    for (f, y, kinetic_imag, kinetic_real, 0..) |*out, psi, k_imag, k_real, i| {
-        out.* = a.Complex.init(
-            simulation.hamiltonianEntry(i, k_imag, psi.im),
-            -simulation.hamiltonianEntry(i, k_real, psi.re),
-        );
+    if (simulation.backend == .gpu) {
+        simulation.applyGpu(sunvec_y, sunvec_f) catch return -1;
+    } else {
+        simulation.applyCpu(simulation.hostState(sunvec_y), simulation.hostState(sunvec_f));
     }
 
     return 0;
@@ -754,7 +906,10 @@ fn elapsedSeconds(io: std.Io, start: std.Io.Timestamp) f64 {
 
 const usage = std.fmt.comptimePrint(
     \\usage: schrodinger [options]
+    \\  --backend=gpu|stencil|cpu  Hamiltonian backend (default: gpu if Vulkan has fp64, else stencil)
     \\  --frames=N                 stop after N of the {d} output intervals
+    \\  --no-output                do not write schrodinger3d/
+    \\  --all-fields               also write psi_real, psi_imag and potential (4x the disk space)
     \\
 , .{Nt});
 
@@ -763,10 +918,23 @@ pub fn main(init: std.process.Init) !void {
     const run_start = std.Io.Timestamp.now(init.io, .awake);
 
     // Parse arguments before the slow setup so mistakes are reported immediately.
+    var requested_backend: ?Backend = null;
+    var output_enabled = true;
+    var all_fields = false;
     var frames: usize = Nt;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     for (args[@min(1, args.len)..]) |arg| {
-        if (std.mem.startsWith(u8, arg, "--frames=")) {
+        if (std.mem.eql(u8, arg, "--backend=cpu")) {
+            requested_backend = .cpu;
+        } else if (std.mem.eql(u8, arg, "--backend=gpu")) {
+            requested_backend = .gpu;
+        } else if (std.mem.eql(u8, arg, "--backend=stencil")) {
+            requested_backend = .stencil;
+        } else if (std.mem.eql(u8, arg, "--no-output")) {
+            output_enabled = false;
+        } else if (std.mem.eql(u8, arg, "--all-fields")) {
+            all_fields = true;
+        } else if (std.mem.startsWith(u8, arg, "--frames=")) {
             frames = std.fmt.parseInt(usize, arg["--frames=".len..], 10) catch Nt + 1;
             if (frames > Nt) {
                 std.debug.print("ERROR: --frames needs a whole number from 0 to {d}\n{s}", .{ Nt, usage });
@@ -777,11 +945,16 @@ pub fn main(init: std.process.Init) !void {
             return error.InvalidArgument;
         }
     }
+    // Probe Vulkan only when it may be used. Without a double-precision device the host
+    // stencil is the fastest backend.
+    const backend: Backend = requested_backend orelse if (a.N_VSupportsDouble_Vulkan() != 0) .gpu else .stencil;
+    if (requested_backend == Backend.gpu and a.N_VSupportsDouble_Vulkan() == 0) {
+        std.debug.print("ERROR: --backend=gpu needs a Vulkan device with shaderFloat64; try --backend=stencil\n", .{});
+        return error.InvalidArgument;
+    }
 
-    // Build FEM data structures and seed ARKODE's state vector.
-    var simulation = try Simulation.init(init.io, init.gpa);
-    defer simulation.deinit();
-
+    // SUNDIALS requires the context to outlive every vector, including the
+    // simulation's, so create it first and free it last.
     var sunctx: a.SUNContext = null;
     if (a.SUNContext_Create(a.SUN_COMM_NULL, &sunctx) != 0) {
         std.debug.print("ERROR: SUNContext_Create failed\n", .{});
@@ -789,8 +962,14 @@ pub fn main(init: std.process.Init) !void {
     }
     defer _ = a.SUNContext_Free(&sunctx);
 
-    const sunvec_y = try a.N_VNew_Complex(@intCast(simulation.ndofs), sunctx);
-    defer a.N_VDestroy_Complex(sunvec_y);
+    // Build FEM data structures and seed ARKODE's state vector.
+    var simulation = try Simulation.init(init.io, init.gpa);
+    defer simulation.deinit();
+    simulation.output_enabled = output_enabled;
+    simulation.all_fields = all_fields;
+    try simulation.configure(backend, sunctx);
+    const sunvec_y = (if (backend == .gpu) a.N_VNew_Vulkan(@intCast(2 * simulation.ndofs), sunctx) else a.N_VNew_Serial(@intCast(2 * simulation.ndofs), sunctx)) orelse return error.SetupFailed;
+    defer a.N_VDestroy(sunvec_y);
     try simulation.initializeState(sunvec_y);
 
     // Size the fixed internal step from the fastest mode of the discrete Hamiltonian.
@@ -892,8 +1071,11 @@ pub fn main(init: std.process.Init) !void {
         return error.SetupFailed;
     }
 
-    const y = a.N_VGetCVec(sunvec_y);
-    var diagnostics = simulation.computeDiagnostics(y);
+    if (a.ARKodeSetInterpolantType(arkode_mem.?, a.ARK_INTERP_NONE) != 0) {
+        std.debug.print("ERROR: ARKodeSetInterpolantType failed\n", .{});
+        return error.SetupFailed;
+    }
+    var diagnostics = try simulation.computeDiagnostics(sunvec_y);
 
     // Emit the initial diagnostics row and visualization frame.
     std.debug.print("\n step        t            norm         x_mean     y_mean     z_mean    sigma_x   sigma_y   sigma_z   peak|psi|\n", .{});
@@ -910,7 +1092,7 @@ pub fn main(init: std.process.Init) !void {
         diagnostics.sigma_z,
         diagnostics.peak_amp,
     });
-    simulation.save(0, tcur);
+    try simulation.save(0, tcur, sunvec_y);
 
     var stepping_seconds: f64 = 0;
     var diagnostic_seconds: f64 = 0;
@@ -934,7 +1116,7 @@ pub fn main(init: std.process.Init) !void {
 
         stepping_seconds += elapsedSeconds(init.io, step_start);
         const diagnostic_start = std.Io.Timestamp.now(init.io, .awake);
-        diagnostics = simulation.computeDiagnostics(y);
+        diagnostics = try simulation.computeDiagnostics(sunvec_y);
         diagnostic_seconds += elapsedSeconds(init.io, diagnostic_start);
         std.debug.print(" {:>4}  {d:.6}  {d:.10}  {d:.6}  {d:.6}  {d:.6}  {d:.6}  {d:.6}  {d:.6}  {d:.6}\n", .{
             step,
@@ -956,7 +1138,7 @@ pub fn main(init: std.process.Init) !void {
         }
 
         const save_start = std.Io.Timestamp.now(init.io, .awake);
-        simulation.save(step, tcur);
+        try simulation.save(step, tcur, sunvec_y);
         saving_seconds += elapsedSeconds(init.io, save_start);
     }
 
@@ -965,7 +1147,7 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("-----------------------------------------------------------------------------------------------------------------\n", .{});
     ARKStepStats(arkode_mem.?);
     std.debug.print("    Expected steps = {} ({} outputs x {} substeps)\n", .{ frames * internal_substeps, frames, internal_substeps });
-    std.debug.print("Wrote ParaView output under schrodinger3d/\n", .{});
+    if (simulation.output_enabled) std.debug.print("Wrote ParaView output under schrodinger3d/\n", .{});
     std.debug.print("Final packet center: ({d:.6}, {d:.6}, {d:.6}), norm = {d:.6}\n\n", .{
         diagnostics.x_mean,
         diagnostics.y_mean,

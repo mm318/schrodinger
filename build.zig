@@ -23,6 +23,17 @@ pub fn build(b: *std.Build) void {
     exe_mod.addImport("cmfem", mfem_dep.module("cmfem"));
     exe_mod.addImport("arkode-zig", arkode_dep.module("arkode-zig"));
 
+    const writer_dep = b.dependency("vtu_writer", .{ .target = target, .optimize = optimize });
+    exe_mod.addImport("vtu_writer", writer_dep.module("vtu_writer"));
+    for ([_][]const u8{ "hamiltonian", "density" }) |name| {
+        const shader = b.addSystemCommand(&.{ "slangc", "-target", "spirv", "-profile", "cs_6_2", "-entry", "main", "-O3" });
+        shader.addFileArg(b.path(b.fmt("src/{s}.slang", .{name})));
+        shader.addArg("-o");
+        exe_mod.addAnonymousImport(name, .{ .root_source_file = shader.addOutputFileArg(b.fmt("{s}.spv", .{name})) });
+    }
+    const tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("src/spectral.zig"), .target = target, .optimize = optimize }) });
+    b.step("test", "Check the spectral-element tables").dependOn(&b.addRunArtifact(tests).step);
+
     const exe = b.addExecutable(.{
         .name = "schrodinger",
         .root_module = exe_mod,
