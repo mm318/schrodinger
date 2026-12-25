@@ -31,8 +31,11 @@ pub fn build(b: *std.Build) void {
         shader.addArg("-o");
         exe_mod.addAnonymousImport(name, .{ .root_source_file = shader.addOutputFileArg(b.fmt("{s}.spv", .{name})) });
     }
-    const tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path("src/spectral.zig"), .target = target, .optimize = optimize }) });
-    b.step("test", "Check the spectral-element tables").dependOn(&b.addRunArtifact(tests).step);
+    const test_step = b.step("test", "Check the spectral-element tables and the time-step limit");
+    for ([_][]const u8{ "src/spectral.zig", "src/stability.zig" }) |path| {
+        const tests = b.addTest(.{ .root_module = b.createModule(.{ .root_source_file = b.path(path), .target = target, .optimize = optimize }) });
+        test_step.dependOn(&b.addRunArtifact(tests).step);
+    }
 
     const exe = b.addExecutable(.{
         .name = "schrodinger",

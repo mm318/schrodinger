@@ -1,6 +1,7 @@
 struct Params { uint nx; uint ny; uint nz; uint p; };
 [[vk::push_constant]] ConstantBuffer<Params> params;
 [[vk::binding(0,0)]] RWStructuredBuffer<double> psi;
+// Potential at every node, followed by the absorption rate at every node.
 [[vk::binding(1,0)]] RWStructuredBuffer<double> potential;
 [[vk::binding(2,0)]] RWStructuredBuffer<double> coefficients;
 [[vk::binding(3,0)]] RWStructuredBuffer<double> result;
@@ -26,6 +27,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             sr += c*psi[j]; si += c*psi[total+j];
         }
     }
-    result[i] = si + potential[i]*psi[total+i];
-    result[total+i] = -(sr + potential[i]*psi[i]);
+    double w = potential[total+i];
+    result[i] = si + potential[i]*psi[total+i] - w*psi[i];
+    result[total+i] = -(sr + potential[i]*psi[i]) - w*psi[total+i];
 }

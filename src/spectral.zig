@@ -89,22 +89,25 @@ pub fn Grid(comptime p: usize, comptime nel: [3]usize, comptime elements_per_uni
             return error.UnrecognizedNode;
         }
 
-        /// Computes output = sign * (0.5 K input + potential * input), spreading z-slabs over
+        /// Decay of the output component: subtracts rate * state at every node.
+        pub const Damping = struct { rate: []const f64, state: []const f64 };
+
+        /// Computes output = sign * (0.5 K input + potential * input) - damping, spreading z-slabs over
         /// the worker pool of `io`. Returns false if a slab had to run on the calling thread
         /// because no worker was available.
-        pub fn apply(self: *const Self, io: std.Io, sign: f64, input: []const f64, potential: []const f64, output: []f64) bool {
+        pub fn apply(self: *const Self, io: std.Io, sign: f64, input: []const f64, potential: []const f64, damping: ?Damping, output: []f64) bool {
             const workers = @min(8, n[2]);
             var group: std.Io.Group = .init;
             var parallel = true;
             for (0..workers - 1) |i| {
                 const start = n[2] * i / workers;
                 const end = n[2] * (i + 1) / workers;
-                group.concurrent(io, applyRange, .{ self, sign, input, potential, output, start, end }) catch {
+                group.concurrent(io, applyRange, .{ self, sign, input, potential, damping, output, start, end }) catch {
                     parallel = false;
-                    self.applyRange(sign, input, potential, output, start, end);
+                    self.applyRange(sign, input, potential, damping, output, start, end);
                 };
             }
-            self.applyRange(sign, input, potential, output, n[2] * (workers - 1) / workers, n[2]);
+            self.applyRange(sign, input, potential, damping, output, n[2] * (workers - 1) / workers, n[2]);
             // Every task has finished when await returns, even if it reports cancelation.
             group.await(io) catch {};
             return parallel;
@@ -113,7 +116,7 @@ pub fn Grid(comptime p: usize, comptime nel: [3]usize, comptime elements_per_uni
         /// One x-row of the input and its weight in the row being computed.
         const Term = struct { start: usize, weight: f64 };
 
-        fn applyRange(self: *const Self, sign: f64, input: []const f64, potential: []const f64, output: []f64, start: usize, end: usize) void {
+        fn applyRange(self: *const Self, sign: f64, input: []const f64, potential: []const f64, damping: ?Damping, output: []f64, start: usize, end: usize) void {
             const nx = n[0];
             var padded: [nx + 2 * p]f64 = undefined;
             for (start..end) |z| for (0..n[1]) |y| {
@@ -155,6 +158,10 @@ pub fn Grid(comptime p: usize, comptime nel: [3]usize, comptime elements_per_uni
                 x = 0;
                 while (x + lanes <= nx) : (x += lanes) self.finishBlock(lanes, sign, input, potential[row..], row, terms[0..term_count], out, x);
                 while (x < nx) : (x += 1) self.finishBlock(1, sign, input, potential[row..], row, terms[0..term_count], out, x);
+
+                if (damping) |loss| {
+                    for (out, loss.rate[row..][0..nx], loss.state[row..][0..nx]) |*value, rate, state| value.* -= rate * state;
+                }
             };
         }
 
@@ -201,7 +208,7 @@ test "three-dimensional periodic stencil and potential on a constant" {
     const input: [G.count]f64 = @splat(2);
     const potential: [G.count]f64 = @splat(-7);
     var output: [G.count]f64 = undefined;
-    try std.testing.expect(grid.apply(std.testing.io, 1, &input, &potential, &output));
+    try std.testing.expect(grid.apply(std.testing.io, 1, &input, &potential, null, &output));
     for (output) |value| try std.testing.expectApproxEqAbs(@as(f64, -14), value, 1e-11);
 }
 
@@ -222,7 +229,7 @@ test "stencil on an oblong box reproduces a product of waves" {
         potential[i] = grid.coordinates[x];
         i += 1;
     };
-    try std.testing.expect(grid.apply(std.testing.io, -1, input, potential, output));
+    try std.testing.expect(grid.apply(std.testing.io, -1, input, potential, .{ .rate = potential, .state = input }, output));
     const energy = 0.5 * (k[0] * k[0] + k[1] * k[1] + k[2] * k[2]);
-    for (input, potential, output) |psi, v, value| try std.testing.expectApproxEqAbs(-(energy + v) * psi, value, 1e-2);
+    for (input, potential, output) |psi, v, value| try std.testing.expectApproxEqAbs(-(energy + v) * psi - v * psi, value, 1e-2);
 }

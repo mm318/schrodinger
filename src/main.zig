@@ -3,19 +3,20 @@ const std = @import("std");
 const a = @import("arkode-zig");
 const cm = @import("cmfem");
 const vtu = @import("vtu_writer");
+const rk4Steps = @import("stability.zig").rk4Steps;
 const Grid = @import("spectral.zig").Grid(@intCast(fem_order), box_elements, elements_per_unit);
 const Backend = enum { cpu, gpu, stencil };
+
+// Not re-exported by arkode-zig.
+extern fn SUNContext_GetLastError(sunctx: a.SUNContext) c_int;
 
 const Nt: usize = 100;
 const T0: f64 = 0.0;
 const Tf: f64 = 0.021;
 
-// Classical RK4 is stable on a purely imaginary spectrum while |omega| * dt <= 2 * sqrt(2).
-const rk4_imag_stability_limit: f64 = 2.0 * std.math.sqrt2;
-const time_step_safety: f64 = 0.85;
 const spectral_radius_iterations: usize = 40;
 // Threads for ARKODE's vector operations when the state is in host memory.
-const vector_threads: c_int = 8;
+const vector_threads = 8;
 // ARKODE's "no implicit table" id, selecting a purely explicit method.
 const arkode_dirk_none: c_int = -1;
 
@@ -25,8 +26,9 @@ const arkode_dirk_none: c_int = -1;
 // outside the packet spectrum. Startup prints a warning otherwise.
 const fem_order: c_int = 4;
 const elements_per_unit: usize = 40;
-// The box is long in x to hold the packet, the crystal and the reflected packet.
-const box_elements = [3]usize{ 144, 48, 48 };
+// The box is long in x to hold the packet, the crystal, the reflected packet and an open end
+// on each side.
+const box_elements = [3]usize{ 176, 48, 48 };
 const min_nodes_per_wavelength: f64 = 5.0;
 
 const domain_x: f64 = @as(f64, @floatFromInt(box_elements[0])) / elements_per_unit;
@@ -34,19 +36,19 @@ const domain_y: f64 = @as(f64, @floatFromInt(box_elements[1])) / elements_per_un
 const domain_z: f64 = @as(f64, @floatFromInt(box_elements[2])) / elements_per_unit;
 const domain = [3]f64{ domain_x, domain_y, domain_z };
 const two_pi: f64 = 2.0 * std.math.pi;
-// Upper bound on fixed RK4 substeps per output interval, far above the 11 the current mesh needs.
-const max_internal_substeps: f64 = 1.0e6;
+// Upper bound on fixed RK4 substeps per output interval, far above the 38 the current mesh needs.
+const max_internal_substeps: usize = 1_000_000;
 
 // The packet is long in x and wide in y and z so that its momentum is sharp enough for almost
 // all of it to fall inside the crystal's band gap.
 const packet_radius_x: f64 = 0.4;
 const packet_radius_yz: f64 = 0.25;
-const packet_x0: f64 = 0.9;
+const packet_x0: f64 = 1.3;
 const packet_y0: f64 = 0.5 * domain_y;
 const packet_z0: f64 = 0.5 * domain_z;
 // Wavelengths per box length; whole numbers keep the phase continuous across the periodic faces.
-// k = 2 pi * 63 / 3.6 = 110 is a 10.5 eV electron, in the middle of the band gap.
-const packet_mode_x: f64 = 63.0;
+// k = 2 pi * 77 / 4.4 = 110 is a 10.5 eV electron, in the middle of the band gap.
+const packet_mode_x: f64 = 77.0;
 const packet_mode_y: f64 = 0.0;
 const packet_mode_z: f64 = 0.0;
 const packet_kx: f64 = two_pi * packet_mode_x / domain_x;
@@ -62,7 +64,7 @@ const packet_wavenumber_halfwidth = 4.0 / (std.math.sqrt2 * @min(packet_radius_x
 // lattice_constant. It repeats without a seam across the periodic y and z faces and leaves
 // vacuum in front of and behind it in x, where the packet starts and leaves.
 const atoms_per_unit: usize = 20;
-const crystal_first_layer: usize = 40; // empty cells between x = 0 and the crystal
+const crystal_first_layer: usize = 48; // empty cells between x = 0 and the crystal
 const crystal_layers: usize = 16;
 const lattice_constant = 1.0 / @as(f64, @floatFromInt(atoms_per_unit));
 const elements_per_cell = elements_per_unit / atoms_per_unit;
@@ -100,6 +102,34 @@ comptime {
         @compileError("nucleus_potential must be recalibrated for this mesh, atom size or packet energy");
     }
 }
+// Absorption: the electron leaves its elastic state when it excites an atom, which a real
+// potential cannot describe. An imaginary part -i W(r) removes that probability instead, at
+// the rate 2 W |psi|^2. W follows the electron cloud of each atom, exp(-2 g r), and its
+// integral over one atom is v sigma / 2, so an electron of speed v decays over the mean free
+// path 1 / (n sigma) in a gas of n such atoms per unit volume.
+// sigma is the total 1s-2s plus 1s-2p cross section of a hydrogen atom in units of a0^2, from
+// the collision strengths 0.245 and 0.402 of Callaway, At. Data Nucl. Data Tables 57, 9 (1994):
+// sigma = pi (0.245 + 0.402) / (2 k^2) with k^2 = 0.774 Ry. No other excitation is open here.
+const excitation_cross_section: f64 = 1.315 * bohr_radius * bohr_radius;
+comptime {
+    if (@abs(packet_wavenumber * bohr_radius - 0.8796) > 0.002) {
+        @compileError("excitation_cross_section must be updated for this packet energy");
+    }
+}
+const atomic_mean_free_path = lattice_constant * lattice_constant * lattice_constant / excitation_cross_section;
+const angstrom = bohr_radius / 0.529177;
+
+// Open ends: the electron leaves through both x faces into free space. The mesh is periodic,
+// so a strip of vacuum at each end absorbs what enters it before it can reach the other side.
+// The loss rate grows as the cube of the depth into the strip, too gradually to reflect.
+// About 1e-7 of a free packet at the packet's k = 110 survives them (see AGENTS.md).
+const open_end_width: f64 = 0.4;
+const open_end_peak_rate: f64 = 5000.0;
+comptime {
+    if (open_end_width > crystal_x_min or crystal_x_max > domain_x - open_end_width) {
+        @compileError("the crystal must lie between the open ends");
+    }
+}
 // exp(-2 g r) is below 1e-15 beyond this distance.
 const atom_cutoff_radius = 17.5 * bohr_radius;
 // Two points closer than this are the same mesh node.
@@ -133,6 +163,44 @@ const Diagnostics = struct {
     peak_amp: f64,
     in_crystal: f64, // probability of being between the crystal faces
     beyond_crystal: f64, // probability of being behind the crystal, up to the end of the box
+    loss_rate: Losses, // probability lost per unit time
+};
+
+// When the packet's center reaches the crystal. Nothing can have come back from the crystal, or
+// crossed it, and reached an open end by then.
+const launch_end_time = (crystal_x_min - packet_x0) / packet_group_velocity_x;
+comptime {
+    if (!(launch_end_time > 0.0)) {
+        @compileError("the packet must start in front of the crystal and move toward it");
+    }
+}
+
+/// Probability removed by the open ends and by the crystal.
+const Losses = struct {
+    /// Lost to either end before launch_end_time: the tails of the initial packet, which
+    /// start out inside the absorbing strips and never meet the crystal.
+    launch: f64 = 0.0,
+    left_end: f64 = 0.0,
+    right_end: f64 = 0.0,
+    crystal: f64 = 0.0,
+
+    /// Adds the loss over the interval from start to end, given the loss rates at both times.
+    fn accumulate(self: *Losses, before: Losses, after: Losses, start: f64, end: f64) void {
+        const half = 0.5 * (end - start);
+        const left_end = half * (before.left_end + after.left_end);
+        const right_end = half * (before.right_end + after.right_end);
+        if (end <= launch_end_time) {
+            self.launch += left_end + right_end;
+        } else {
+            self.left_end += left_end;
+            self.right_end += right_end;
+        }
+        self.crystal += half * (before.crystal + after.crystal);
+    }
+
+    fn total(self: Losses) f64 {
+        return self.launch + self.left_end + self.right_end + self.crystal;
+    }
 };
 
 /// Returns the square of a scalar value.
@@ -171,10 +239,15 @@ fn latticeSite(i: usize) f64 {
     return (@as(f64, @floatFromInt(i)) + 0.5) * lattice_constant;
 }
 
-/// Sums the potentials of all atoms at a point, or returns null at a nucleus.
-fn crystalPotential(x: f64, y: f64, z: f64) ?f64 {
+/// Potential and unscaled absorption profile at a point.
+const CrystalSample = struct { potential: ?f64, cloud: f64 };
+
+/// Sums the contributions of all atoms at a point. The potential is null at a nucleus.
+fn sampleCrystal(x: f64, y: f64, z: f64) CrystalSample {
     const cutoff2 = sqr(atom_cutoff_radius);
     var sum: f64 = 0.0;
+    var cloud: f64 = 0.0;
+    var at_nucleus = false;
     for (crystal_first_layer..crystal_first_layer + crystal_layers) |i| {
         const dx2 = sqr(periodicOffset(x, latticeSite(i), domain_x));
         if (dx2 > cutoff2) continue;
@@ -185,27 +258,47 @@ fn crystalPotential(x: f64, y: f64, z: f64) ?f64 {
                 const r2 = dxy2 + sqr(periodicOffset(z, latticeSite(k), domain_z));
                 if (r2 > cutoff2) continue;
                 const r = @sqrt(r2);
-                if (r < node_tolerance) return null;
-                sum -= potential_strength * (1.0 / r + potential_strength) * @exp(-2.0 * potential_strength * r);
+                const decay = @exp(-2.0 * potential_strength * r);
+                cloud += decay;
+                if (r < node_tolerance) {
+                    at_nucleus = true;
+                } else {
+                    sum -= potential_strength * (1.0 / r + potential_strength) * decay;
+                }
             }
         }
     }
-    return sum;
+    return .{ .potential = if (at_nucleus) null else sum, .cloud = cloud };
 }
 
-/// Samples the crystal potential at the nodes, using nucleus_potential at the nuclei.
-fn sampleCrystalPotential(potential: []f64, x: []const f64, y: []const f64, z: []const f64) !void {
+/// Samples the crystal potential, using nucleus_potential at the nuclei, and the absorption
+/// rate W at the nodes. W is scaled so that its lumped-mass integral over the crystal is
+/// v d^3 / (2 mean_free_path) per atom; an infinite path turns absorption off.
+fn sampleCrystalFields(potential: []f64, absorption: []f64, mean_free_path: f64, mass: []const f64, x: []const f64, y: []const f64, z: []const f64) !void {
     var nucleus_count: usize = 0;
-    for (potential, x, y, z) |*value, xi, yi, zi| {
-        value.* = crystalPotential(xi, yi, zi) orelse at_nucleus: {
+    var cloud_integral: f64 = 0.0;
+    for (potential, absorption, mass, x, y, z) |*value, *rate, m, xi, yi, zi| {
+        const sample = sampleCrystal(xi, yi, zi);
+        value.* = sample.potential orelse at_nucleus: {
             nucleus_count += 1;
             break :at_nucleus nucleus_potential;
         };
+        rate.* = sample.cloud;
+        cloud_integral += m * sample.cloud;
     }
+    const cell_volume = lattice_constant * lattice_constant * lattice_constant;
+    const scale = @as(f64, @floatFromInt(atom_count)) * packet_wavenumber * cell_volume / (2.0 * mean_free_path * cloud_integral);
+    for (absorption) |*rate| rate.* *= scale;
     if (nucleus_count != atom_count) {
         std.debug.print("ERROR: {} of {} nuclei lie on mesh nodes\n", .{ nucleus_count, atom_count });
         return error.SetupFailed;
     }
+}
+
+/// Loss rate of the amplitude at x in the absorbing strips of the open ends.
+fn openEndRate(x: f64) f64 {
+    const depth = @max(open_end_width - x, x - (domain_x - open_end_width)) / open_end_width;
+    return if (depth > 0.0) open_end_peak_rate * depth * depth * depth else 0.0;
 }
 
 /// Returns the first element stop band k = m * pi / H that falls inside the incident
@@ -355,6 +448,7 @@ const Simulation = struct {
     mass: []f64,
     inv_mass: []f64,
     potential: []f64,
+    absorption: []f64, // loss rate W of the amplitude
     x_coord: []f64,
     y_coord: []f64,
     z_coord: []f64,
@@ -363,9 +457,10 @@ const Simulation = struct {
     grid: Grid = undefined,
     permutation: []usize = &.{}, // MFEM index -> grid index
     grid_potential: []f64 = &.{},
+    grid_absorption: []f64 = &.{},
     grid_mass: []f64 = &.{},
     backend: Backend = .cpu,
-    gpu_potential: a.N_Vector = null,
+    gpu_potential: a.N_Vector = null, // potential, then absorption
     gpu_coefficients: a.N_Vector = null,
     gpu_density: a.N_Vector = null,
     h_kernel: a.N_VulkanKernel = null,
@@ -415,7 +510,7 @@ const Simulation = struct {
     };
 
     /// Creates all mesh, FEM, operator, state, and output resources.
-    fn init(io: std.Io, gpa: std.mem.Allocator, backend: Backend) !Simulation {
+    fn init(io: std.Io, gpa: std.mem.Allocator, backend: Backend, mean_free_path: f64, open_ends: bool) !Simulation {
         std.debug.print("\n3D Schrödinger FEM setup:\n", .{});
         var setup_timer = SetupTimer.init(io);
 
@@ -516,7 +611,13 @@ const Simulation = struct {
         // potential term diagonal, using the same quadrature as the mass itself.
         const potential = try gpa.alloc(f64, ndofs);
         errdefer gpa.free(potential);
-        try sampleCrystalPotential(potential, x_coord, y_coord, z_coord);
+        const absorption = try gpa.alloc(f64, ndofs);
+        errdefer gpa.free(absorption);
+        try sampleCrystalFields(potential, absorption, mean_free_path, mass, x_coord, y_coord, z_coord);
+        // The strips lie in the vacuum, so their loss never overlaps the crystal's.
+        if (open_ends) for (absorption, x_coord) |*rate, x| {
+            rate.* += openEndRate(x);
+        };
 
         const prob = try gpa.alloc(f64, ndofs);
         errdefer gpa.free(prob);
@@ -533,6 +634,7 @@ const Simulation = struct {
             .mass = mass,
             .inv_mass = inv_mass,
             .potential = potential,
+            .absorption = absorption,
             .x_coord = x_coord,
             .y_coord = y_coord,
             .z_coord = z_coord,
@@ -544,15 +646,26 @@ const Simulation = struct {
 
     /// Releases the resources owned by the simulation.
     fn deinit(self: *Simulation) void {
+        self.releaseGpu();
+        self.gpa.free(self.grid_mass);
+        self.gpa.free(self.grid_absorption);
+        self.gpa.free(self.grid_potential);
+        self.gpa.free(self.prob);
+        self.releaseSetupData();
+    }
+
+    /// Frees the GPU kernels and vectors, whichever of them exist.
+    fn releaseGpu(self: *Simulation) void {
         a.N_VKernelDestroy_Vulkan(self.density_kernel);
         a.N_VKernelDestroy_Vulkan(self.h_kernel);
         a.N_VDestroy(self.gpu_density);
         a.N_VDestroy(self.gpu_coefficients);
         a.N_VDestroy(self.gpu_potential);
-        self.gpa.free(self.grid_mass);
-        self.gpa.free(self.grid_potential);
-        self.gpa.free(self.prob);
-        self.releaseSetupData();
+        self.density_kernel = null;
+        self.h_kernel = null;
+        self.gpu_density = null;
+        self.gpu_coefficients = null;
+        self.gpu_potential = null;
     }
 
     /// Frees the MFEM objects and MFEM-ordered fields, several gigabytes on the current mesh.
@@ -564,6 +677,7 @@ const Simulation = struct {
         self.gpa.free(self.z_coord);
         self.gpa.free(self.y_coord);
         self.gpa.free(self.x_coord);
+        self.gpa.free(self.absorption);
         self.gpa.free(self.potential);
         self.gpa.free(self.inv_mass);
         cm.CMFEM_Vector_Delete(self.mass_diag);
@@ -611,12 +725,15 @@ const Simulation = struct {
         return ptr[0 .. 2 * self.ndofs];
     }
 
-    fn configure(self: *Simulation, backend: Backend, sunctx: a.SUNContext) !void {
+    /// Builds the grid-order fields and the chosen backend, and checks it against MFEM. With
+    /// allow_fallback, a GPU that cannot be set up is replaced by the host stencil.
+    fn configure(self: *Simulation, backend: Backend, allow_fallback: bool, sunctx: a.SUNContext) !void {
         self.backend = backend;
         self.grid = Grid.init();
         if (self.ndofs != Grid.count) return error.InvalidGrid;
         self.permutation = try self.gpa.alloc(usize, self.ndofs);
         self.grid_potential = try self.gpa.alloc(f64, self.ndofs);
+        self.grid_absorption = try self.gpa.alloc(f64, self.ndofs);
         self.grid_mass = try self.gpa.alloc(f64, self.ndofs);
         const seen = try self.gpa.alloc(bool, self.ndofs);
         defer self.gpa.free(seen);
@@ -627,6 +744,7 @@ const Simulation = struct {
             seen[j] = true;
             self.permutation[i] = j;
             self.grid_potential[j] = self.potential[i];
+            self.grid_absorption[j] = self.absorption[i];
             self.grid_mass[j] = self.mass[i];
         }
         var max_row_sum: f64 = 0;
@@ -637,23 +755,33 @@ const Simulation = struct {
         }
         if (max_row_sum > 1e-8) return error.InvalidStencil;
         std.debug.print("    grid permutation is bijective; max stiffness row sum = {e:.3}\n", .{max_row_sum});
-        std.debug.print("    backend = {s}\n", .{@tagName(backend)});
-        if (backend == .cpu) return;
         if (backend == .gpu) {
             self.setupGpu(sunctx) catch |err| {
-                std.debug.print("ERROR: Vulkan setup failed ({s})\n", .{@errorName(err)});
-                return err;
+                if (!allow_fallback) {
+                    std.debug.print("ERROR: Vulkan setup failed ({s}); try --backend=stencil\n", .{@errorName(err)});
+                    return err;
+                }
+                std.debug.print("WARNING: Vulkan setup failed ({s}), using the CPU stencil instead\n", .{@errorName(err)});
+                self.releaseGpu();
+                // ARKODE refuses to allocate its vectors while the context remembers an error;
+                // reading the error clears it.
+                _ = SUNContext_GetLastError(sunctx);
+                self.backend = .stencil;
             };
         }
+        std.debug.print("    backend = {s}\n", .{@tagName(self.backend)});
+        if (self.backend == .cpu) return;
         try self.checkOperator(sunctx);
     }
 
     /// Uploads the potential and stencil coefficients and creates the GPU kernels.
     fn setupGpu(self: *Simulation, sunctx: a.SUNContext) !void {
-        self.gpu_potential = a.N_VNew_Vulkan(@intCast(self.ndofs), sunctx) orelse return error.SetupFailed;
+        self.gpu_potential = a.N_VNew_Vulkan(@intCast(2 * self.ndofs), sunctx) orelse return error.SetupFailed;
         self.gpu_coefficients = a.N_VNew_Vulkan(@intCast(self.grid.coefficients.len), sunctx) orelse return error.SetupFailed;
         self.gpu_density = a.N_VNew_Vulkan(@intCast(self.ndofs), sunctx) orelse return error.SetupFailed;
-        @memcpy(a.N_VGetHostArrayPointer_Vulkan(self.gpu_potential)[0..self.ndofs], self.grid_potential);
+        const fields = a.N_VGetHostArrayPointer_Vulkan(self.gpu_potential)[0 .. 2 * self.ndofs];
+        @memcpy(fields[0..self.ndofs], self.grid_potential);
+        @memcpy(fields[self.ndofs..], self.grid_absorption);
         @memcpy(a.N_VGetHostArrayPointer_Vulkan(self.gpu_coefficients)[0..self.grid.coefficients.len], &self.grid.coefficients);
         a.N_VCopyToDevice_Vulkan(self.gpu_potential);
         a.N_VCopyToDevice_Vulkan(self.gpu_coefficients);
@@ -674,8 +802,10 @@ const Simulation = struct {
     }
 
     fn applyStencil(self: *Simulation, y: []const f64, f: []f64) void {
-        const imag_parallel = self.grid.apply(self.io, 1, y[self.ndofs..], self.grid_potential, f[0..self.ndofs]);
-        const real_parallel = self.grid.apply(self.io, -1, y[0..self.ndofs], self.grid_potential, f[self.ndofs..]);
+        const re = y[0..self.ndofs];
+        const im = y[self.ndofs..];
+        const imag_parallel = self.grid.apply(self.io, 1, im, self.grid_potential, .{ .rate = self.grid_absorption, .state = re }, f[0..self.ndofs]);
+        const real_parallel = self.grid.apply(self.io, -1, re, self.grid_potential, .{ .rate = self.grid_absorption, .state = im }, f[self.ndofs..]);
         if (!imag_parallel or !real_parallel) self.warnSerial();
     }
 
@@ -694,6 +824,10 @@ const Simulation = struct {
         } else {
             self.applyMfemChannel(&self.real_part, 1, im, f[0..self.ndofs]);
             self.applyMfemChannel(&self.real_part, -1, re, f[self.ndofs..]);
+        }
+        for (self.grid_absorption, re, im, f[0..self.ndofs], f[self.ndofs..]) |rate, y_re, y_im, *f_re, *f_im| {
+            f_re.* -= rate * y_re;
+            f_im.* -= rate * y_im;
         }
     }
 
@@ -761,11 +895,13 @@ const Simulation = struct {
 
         var norm: f64 = 0;
         var marginal: [3][Grid.max_n]f64 = @splat(@splat(0));
+        var loss: [Grid.n[0]]f64 = @splat(0); // probability lost per unit time, by x
         var j: usize = 0;
         for (0..Grid.n[2]) |z| for (0..Grid.n[1]) |y| for (0..Grid.n[0]) |x| {
             const weighted = self.grid_mass[j] * self.prob[j];
             norm += weighted;
             marginal[0][x] += weighted;
+            loss[x] += 2.0 * self.grid_absorption[j] * weighted;
             marginal[1][y] += weighted;
             marginal[2][z] += weighted;
             j += 1;
@@ -795,7 +931,17 @@ const Simulation = struct {
                 in_crystal += weighted;
             }
         }
-        return .{ .in_crystal = in_crystal, .beyond_crystal = beyond_crystal, .norm = norm, .x_mean = means[0], .y_mean = means[1], .z_mean = means[2], .sigma_x = widths[0], .sigma_y = widths[1], .sigma_z = widths[2], .peak_amp = peak_amp };
+        var loss_rate: Losses = .{};
+        for (loss, self.grid.coordinates[0..Grid.n[0]]) |rate, x| {
+            if (x < open_end_width) {
+                loss_rate.left_end += rate;
+            } else if (x > domain_x - open_end_width) {
+                loss_rate.right_end += rate;
+            } else {
+                loss_rate.crystal += rate;
+            }
+        }
+        return .{ .loss_rate = loss_rate, .in_crystal = in_crystal, .beyond_crystal = beyond_crystal, .norm = norm, .x_mean = means[0], .y_mean = means[1], .z_mean = means[2], .sigma_x = widths[0], .sigma_y = widths[1], .sigma_z = widths[2], .peak_amp = peak_amp };
     }
 
     /// Returns entry i of H psi = M^-1 (0.5 K psi) + V psi, given (K psi)_i.
@@ -815,7 +961,7 @@ const Simulation = struct {
     fn applyRealHamiltonian(self: *Simulation, input: []const f64, output: []f64) void {
         if (self.backend == .cpu) {
             self.applyMfemChannel(&self.real_part, 1, input, output);
-        } else if (!self.grid.apply(self.io, 1, input, self.grid_potential, output)) {
+        } else if (!self.grid.apply(self.io, 1, input, self.grid_potential, null, output)) {
             self.warnSerial();
         }
     }
@@ -952,6 +1098,36 @@ fn ARKStepStats(arkode_mem: *anyopaque) void {
     std.debug.print("    Total explicit RHS evals = {}\n", .{nfe});
 }
 
+/// Reports whether `count` more threads can run at the same time.
+fn canStartThreads(comptime count: usize) bool {
+    const waiter = struct {
+        fn run(release: *std.atomic.Value(bool)) void {
+            while (!release.load(.acquire)) std.Thread.yield() catch {};
+        }
+    };
+    var release = std.atomic.Value(bool).init(false);
+    var threads: [count]std.Thread = undefined;
+    var started: usize = 0;
+    defer {
+        release.store(true, .release);
+        for (threads[0..started]) |thread| thread.join();
+    }
+    while (started < count) : (started += 1) {
+        threads[started] = std.Thread.spawn(.{}, waiter.run, .{&release}) catch return false;
+    }
+    return true;
+}
+
+/// Creates an ARKODE state vector for the backend. SUNDIALS' threaded vectors do not check that
+/// their threads start, and compute garbage if they do not, so use them only when threads are
+/// available.
+fn newState(backend: Backend, len: usize, sunctx: a.SUNContext) !a.N_Vector {
+    if (backend == .gpu) return a.N_VNew_Vulkan(@intCast(len), sunctx) orelse error.SetupFailed;
+    if (canStartThreads(vector_threads)) return a.N_VNew_Pthreads(@intCast(len), vector_threads, sunctx) orelse error.SetupFailed;
+    std.debug.print("WARNING: cannot start {} threads, running vector operations serially (slower)\n", .{vector_threads});
+    return a.N_VNew_Serial(@intCast(len), sunctx) orelse error.SetupFailed;
+}
+
 /// Returns the seconds elapsed since start.
 fn elapsedSeconds(io: std.Io, start: std.Io.Timestamp) f64 {
     return @as(f64, @floatFromInt(start.durationTo(std.Io.Timestamp.now(io, .awake)).toNanoseconds())) / std.time.ns_per_s;
@@ -961,10 +1137,13 @@ const usage = std.fmt.comptimePrint(
     \\usage: schrodinger [options]
     \\  --backend=gpu|stencil|cpu  Hamiltonian backend (default: gpu if Vulkan has fp64, else stencil)
     \\  --frames=N                 stop after N of the {d} output intervals
+    \\  --mean-free-path=L         distance in angstrom over which absorption leaves 1/e of the electron
+    \\                             (default: {d:.1}, from atomic hydrogen; inf turns absorption off)
+    \\  --closed-ends              make the box periodic in x instead of open, so that nothing leaves it
     \\  --no-output                do not write schrodinger3d/
     \\  --all-fields               also write psi_real, psi_imag and potential (4x the disk space)
     \\
-, .{Nt});
+, .{ Nt, atomic_mean_free_path / angstrom });
 
 /// Runs the full 3D finite-element Schrödinger simulation.
 pub fn main(init: std.process.Init) !void {
@@ -974,7 +1153,9 @@ pub fn main(init: std.process.Init) !void {
     var requested_backend: ?Backend = null;
     var output_enabled = true;
     var all_fields = false;
+    var open_ends = true;
     var frames: usize = Nt;
+    var mean_free_path: f64 = atomic_mean_free_path;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     for (args[@min(1, args.len)..]) |arg| {
         if (std.mem.eql(u8, arg, "--backend=cpu")) {
@@ -985,8 +1166,16 @@ pub fn main(init: std.process.Init) !void {
             requested_backend = .stencil;
         } else if (std.mem.eql(u8, arg, "--no-output")) {
             output_enabled = false;
+        } else if (std.mem.eql(u8, arg, "--closed-ends")) {
+            open_ends = false;
         } else if (std.mem.eql(u8, arg, "--all-fields")) {
             all_fields = true;
+        } else if (std.mem.startsWith(u8, arg, "--mean-free-path=")) {
+            mean_free_path = angstrom * (std.fmt.parseFloat(f64, arg["--mean-free-path=".len..]) catch -1.0);
+            if (!(mean_free_path > 0.0)) {
+                std.debug.print("ERROR: --mean-free-path needs a positive number of angstrom, or inf\n{s}", .{usage});
+                return error.InvalidArgument;
+            }
         } else if (std.mem.startsWith(u8, arg, "--frames=")) {
             frames = std.fmt.parseInt(usize, arg["--frames=".len..], 10) catch Nt + 1;
             if (frames > Nt) {
@@ -1000,7 +1189,7 @@ pub fn main(init: std.process.Init) !void {
     }
     // Probe Vulkan only when it may be used. Without a double-precision device the host
     // stencil is the fastest backend.
-    const backend: Backend = requested_backend orelse if (a.N_VSupportsDouble_Vulkan() != 0) .gpu else .stencil;
+    const preferred_backend: Backend = requested_backend orelse if (a.N_VSupportsDouble_Vulkan() != 0) .gpu else .stencil;
     if (requested_backend == Backend.gpu and a.N_VSupportsDouble_Vulkan() == 0) {
         std.debug.print("ERROR: --backend=gpu needs a Vulkan device with shaderFloat64; try --backend=stencil\n", .{});
         return error.InvalidArgument;
@@ -1016,32 +1205,32 @@ pub fn main(init: std.process.Init) !void {
     defer _ = a.SUNContext_Free(&sunctx);
 
     // Build FEM data structures and seed ARKODE's state vector.
-    var simulation = try Simulation.init(init.io, init.gpa, backend);
+    var simulation = try Simulation.init(init.io, init.gpa, preferred_backend, mean_free_path, open_ends);
     defer simulation.deinit();
     simulation.output_enabled = output_enabled;
     simulation.all_fields = all_fields;
-    try simulation.configure(backend, sunctx);
-    const sunvec_y = (if (backend == .gpu) a.N_VNew_Vulkan(@intCast(2 * simulation.ndofs), sunctx) else a.N_VNew_Pthreads(@intCast(2 * simulation.ndofs), vector_threads, sunctx)) orelse return error.SetupFailed;
+    try simulation.configure(preferred_backend, requested_backend == null, sunctx);
+    const backend = simulation.backend;
+    const sunvec_y = try newState(backend, 2 * simulation.ndofs, sunctx);
     defer a.N_VDestroy(sunvec_y);
     try simulation.initializeState(sunvec_y);
 
-    // Size the fixed internal step from the fastest mode of the discrete Hamiltonian.
+    // Size the fixed internal step from the fastest mode of the discrete Hamiltonian and the
+    // strongest absorption.
     // The stiffest modes scale like 1/h^2, so the step follows the mesh automatically.
     const dTout = (Tf - T0) / @as(f64, @floatFromInt(Nt));
     const spectral_radius = try simulation.estimateSpectralRadius();
     const mesh_elements = cm.CMFEM_Mesh_GetNE(simulation.mesh);
     if (backend != .cpu) simulation.releaseSetupData();
-    const stable_step = time_step_safety * rk4_imag_stability_limit / spectral_radius;
-    const substeps_needed = @ceil(dTout / stable_step);
-    if (!(substeps_needed <= max_internal_substeps)) {
-        std.debug.print("ERROR: spectral radius {e} needs {e} substeps per output, more than {e}\n", .{ spectral_radius, substeps_needed, max_internal_substeps });
+    const max_absorption = std.mem.max(f64, simulation.grid_absorption);
+    const internal_substeps = rk4Steps(dTout, spectral_radius, max_absorption, max_internal_substeps) orelse {
+        std.debug.print("ERROR: spectral radius {e} and absorption rate {e} need more than {} substeps per output\n", .{ spectral_radius, max_absorption, max_internal_substeps });
         return error.SetupFailed;
-    }
-    const internal_substeps = @max(1, @as(usize, @intFromFloat(substeps_needed)));
+    };
     const hfixed = dTout / @as(f64, @floatFromInt(internal_substeps));
 
     // Report the run configuration before configuring the time integrator.
-    std.debug.print("\n3D Schrödinger FEM simulation in a {d:.2} x {d:.2} x {d:.2} periodic box:\n", .{ domain_x, domain_y, domain_z });
+    std.debug.print("\n3D Schrödinger FEM simulation in a {d:.2} x {d:.2} x {d:.2} box, periodic in y and z:\n", .{ domain_x, domain_y, domain_z });
     std.debug.print("    FE space = H1 order {}, nodes = {} x {} x {}, true dofs = {}, timesteps = {}\n", .{
         fem_order,
         Grid.n[0],
@@ -1080,6 +1269,15 @@ pub fn main(init: std.process.Init) !void {
         potential_strength,
         nucleus_potential,
     });
+    std.debug.print("    absorption: mean free path = {d:.2} angstrom, crystal depth = {d:.2} angstrom\n", .{
+        mean_free_path / angstrom,
+        (crystal_x_max - crystal_x_min) / angstrom,
+    });
+    if (open_ends) {
+        std.debug.print("    x ends: open, absorbing strips {d:.2} wide\n", .{open_end_width});
+    } else {
+        std.debug.print("    x ends: periodic\n", .{});
+    }
     std.debug.print("    nodes per wavelength: incident packet = {d:.2}\n", .{packet_nodes_per_wavelength});
     if (stopBandInPacketSpectrum()) |band| {
         std.debug.print("    WARNING: element stop band at k = {d:.1} lies inside the packet spectrum [{d:.1}, {d:.1}], change elements_per_unit\n", .{
@@ -1144,6 +1342,7 @@ pub fn main(init: std.process.Init) !void {
     });
     try simulation.save(0, tcur, sunvec_y);
 
+    var losses: Losses = .{};
     var stepping_seconds: f64 = 0;
     var diagnostic_seconds: f64 = 0;
     var saving_seconds: f64 = 0;
@@ -1152,6 +1351,8 @@ pub fn main(init: std.process.Init) !void {
         // Computing each output time directly avoids accumulated rounding, and the stop
         // time makes ARKODE end exactly on it instead of stepping past and interpolating
         // back. ARKODE clears the stop time once reached, so it is set every interval.
+        const previous_time = tcur;
+        const previous_loss_rate = diagnostics.loss_rate;
         const tout = if (step == Nt) Tf else T0 + @as(f64, @floatFromInt(step)) * dTout;
         if (a.ARKodeSetStopTime(arkode_mem.?, tout) != 0) {
             std.debug.print("ERROR: ARKodeSetStopTime failed\n", .{});
@@ -1167,6 +1368,7 @@ pub fn main(init: std.process.Init) !void {
         stepping_seconds += elapsedSeconds(init.io, step_start);
         const diagnostic_start = std.Io.Timestamp.now(init.io, .awake);
         diagnostics = try simulation.computeDiagnostics(sunvec_y);
+        losses.accumulate(previous_loss_rate, diagnostics.loss_rate, previous_time, tcur);
         diagnostic_seconds += elapsedSeconds(init.io, diagnostic_start);
         std.debug.print(" {:>4}  {d:.6}  {d:.10}  {d:.6}  {d:.6}  {d:.6}  {d:.6}  {d:.6}  {d:.6}  {d:.6}\n", .{
             step,
@@ -1181,9 +1383,10 @@ pub fn main(init: std.process.Init) !void {
             diagnostics.peak_amp,
         });
 
-        // An explicit step beyond the stability limit shows up as a runaway norm.
-        if (!(@abs(diagnostics.norm - 1.0) < 0.5)) {
-            std.debug.print("ERROR: norm left [0.5, 1.5], time integration is unstable\n", .{});
+        // An explicit step beyond the stability limit shows up as a runaway norm. Absorption
+        // can only lower it.
+        if (!(diagnostics.norm < 1.5)) {
+            std.debug.print("ERROR: norm exceeded 1.5, time integration is unstable\n", .{});
             return error.EvolveFailed;
         }
 
@@ -1198,11 +1401,24 @@ pub fn main(init: std.process.Init) !void {
     ARKStepStats(arkode_mem.?);
     std.debug.print("    Expected steps = {} ({} outputs x {} substeps)\n", .{ frames * internal_substeps, frames, internal_substeps });
     if (simulation.output_enabled) std.debug.print("Wrote ParaView output under schrodinger3d/\n", .{});
-    std.debug.print("Probability before / inside / beyond the crystal: {d:.5} / {d:.5} / {d:.5}\n", .{
-        diagnostics.norm - diagnostics.in_crystal - diagnostics.beyond_crystal,
+    const before_crystal = diagnostics.norm - diagnostics.in_crystal - diagnostics.beyond_crystal;
+    std.debug.print("Probability still in the box, before / inside / beyond the crystal: {d:.7} / {d:.7} / {d:.7}\n", .{
+        before_crystal,
         diagnostics.in_crystal,
         diagnostics.beyond_crystal,
     });
+    std.debug.print("Probability lost to the left end / crystal / right end: {d:.7} / {d:.7} / {d:.7}\n", .{
+        losses.left_end,
+        losses.crystal,
+        losses.right_end,
+    });
+    std.debug.print("Lost to the ends at launch, before reaching the crystal: {d:.7}\n", .{losses.launch});
+    std.debug.print("Reflected / through (in the box or gone): {d:.7} / {d:.7}\n", .{
+        before_crystal + losses.left_end,
+        diagnostics.beyond_crystal + losses.right_end,
+    });
+    // The losses are integrated from the output frames, the norm by the time integrator.
+    std.debug.print("Unaccounted probability: {e:.2}\n", .{1.0 - diagnostics.norm - losses.total()});
     std.debug.print("Final packet center: ({d:.6}, {d:.6}, {d:.6}), norm = {d:.6}\n\n", .{
         diagnostics.x_mean,
         diagnostics.y_mean,
