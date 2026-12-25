@@ -9,16 +9,16 @@ diagnostics to stderr.
 
 ### Unit tests
 
-`zig build test` runs the 3 spectral-table tests.
+`zig build test` runs the 4 spectral-table and stencil tests.
 
 ### Startup checks
 
 Every run prints these during setup and exits with an error if a limit is exceeded:
 
 - `max stiffness row sum = 1.751e-11` (limit `1e-8`)
-- `<backend> / MFEM collocated operator relative error = 1.020e-14` (limit `1e-10`), for `gpu`
+- `<backend> / MFEM collocated operator relative error = 2.516e-14` (limit `1e-10`), for `gpu`
   and `stencil` only
-- spectral radius `4.3118e5`, 11 internal substeps per output, step `5.4545e-6`
+- spectral radius `4.3136e5`, 38 internal substeps per output, step `5.5263e-6`
 
 ### Backend agreement
 
@@ -26,9 +26,9 @@ Run `zig-out/bin/schrodinger --backend=B --frames=2 --no-output` with `B` set to
 and `cpu`. All three must print exactly these diagnostic rows:
 
 ```
-    0  0.000000  1.0000000000  0.200000  0.500000  0.500000  0.070711  0.070711  0.070711  13.401012
-    1  0.000060  0.9999999837  0.209402  0.500000  0.500000  0.070714  0.070711  0.070711  13.500524
-    2  0.000120  0.9999999675  0.218803  0.500000  0.500000  0.070722  0.070713  0.070713  13.435037
+    0  0.000000  1.0000000000  0.900000  0.600000  0.600000  0.282843  0.176020  0.176020  2.682049
+    1  0.000210  0.9999999946  0.923087  0.600000  0.600000  0.282843  0.176022  0.176022  2.683851
+    2  0.000420  0.9999999901  0.946174  0.600000  0.600000  0.282843  0.176026  0.176026  2.684274
 ```
 
 The `cpu` (MFEM) backend takes about 13 s of stepping per output, so don't use it for full runs.
@@ -44,13 +44,27 @@ awk '$1 ~ /^[0-9]+$/ && NF == 10 { d = $3 - 1; if (d < 0) d = -d; if (d > m) m =
      END { printf "max |norm - 1| = %.3g\n", m }' run.log
 ```
 
-Expected: about `1.60e-6`, limit `1e-5`. The norm falls by about `1.6e-8` per output interval.
-The program itself aborts if the norm leaves `[0.5, 1.5]`. The run should report 1,100 steps
-and 4,400 RHS evaluations. On the Radeon 890M (Mesa RADV), a full GPU run takes 80-90 s.
+Expected: about `1.3e-7`, limit `1e-5`.
+The program itself aborts if the norm leaves `[0.5, 1.5]`. The run should report 3,800 steps
+and 15,200 RHS evaluations. On the Radeon 890M (Mesa RADV), a full GPU run takes 25-40 min,
+depending on other load, and needs about 10 GB of free memory during setup and 6 GB after it.
 
-Known limitation: moving the packet and nucleus together by 0.0084 per axis relative to the mesh
-changed the density by about 1.4% (L2) at frame 40 and 0.9% at frame 60, and the packet widths by
-up to 0.4% (measured 2026-12-04).
+### Reflection
+
+A full run ends with the probability before / inside / beyond the crystal at
+`0.99010 / 0.00960 / 0.00030` (GPU, 2026-12-25).
+
+### Crystal accuracy
+
+`nucleus_potential` in `src/main.zig` was calibrated against converged Fourier split-step solutions
+of one lattice column with the exact potential, at normal incidence (measured 2026-12-24).
+
+- `k = 157`, fraction deflected, mesh / reference: 29.3% / 29.6% for 10 layers.
+- `k = 104`, `110`, `117` with 16 layers, percent beyond / inside the crystal at `t = 2.3 / k`:
+  mesh 3.2 / 47.8, 0.02 / 0.26, 9.1 / 66.0; reference 2.7 / 46.2, 0.05 / 0.28, 9.7 / 65.4.
+
+The value that makes the mesh integral of `V` exact (`-2.5e5`) deflects 51% in the first case, so do
+not use it.
 
 ## Dependencies
 

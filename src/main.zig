@@ -3,81 +3,111 @@ const std = @import("std");
 const a = @import("arkode-zig");
 const cm = @import("cmfem");
 const vtu = @import("vtu_writer");
-const Grid = @import("spectral.zig").Grid(@intCast(fem_order), elements_per_axis << base_uniform_refs);
+const Grid = @import("spectral.zig").Grid(@intCast(fem_order), box_elements, elements_per_unit);
 const Backend = enum { cpu, gpu, stencil };
 
 const Nt: usize = 100;
 const T0: f64 = 0.0;
-const Tf: f64 = 0.006;
+const Tf: f64 = 0.021;
 
 // Classical RK4 is stable on a purely imaginary spectrum while |omega| * dt <= 2 * sqrt(2).
 const rk4_imag_stability_limit: f64 = 2.0 * std.math.sqrt2;
 const time_step_safety: f64 = 0.85;
 const spectral_radius_iterations: usize = 40;
+// Threads for ARKODE's vector operations when the state is in host memory.
+const vector_threads: c_int = 8;
 // ARKODE's "no implicit table" id, selecting a purely explicit method.
 const arkode_dirk_none: c_int = -1;
 
 // Order-4 elements need about 5 nodes per wavelength; lower orders need many more.
 // Element size matters too: order-p elements have narrow stop bands at k * H = m * pi
-// (m = 1 .. p-1, H = element width), so elements_per_axis must keep every m * pi / H
-// outside the packet spectrum. For the current packet that rules out 14-19, 21-29 and
-// 41-59 elements; startup prints a warning for those.
+// (m = 1 .. p-1, H = element width), so elements_per_unit must keep every m * pi / H
+// outside the packet spectrum. Startup prints a warning otherwise.
 const fem_order: c_int = 4;
-const elements_per_axis: usize = 40;
-const base_uniform_refs: usize = 0;
-const nodes_per_axis = @as(usize, @intCast(fem_order)) * (elements_per_axis << base_uniform_refs);
+const elements_per_unit: usize = 40;
+// The box is long in x to hold the packet, the crystal and the reflected packet.
+const box_elements = [3]usize{ 144, 48, 48 };
 const min_nodes_per_wavelength: f64 = 5.0;
 
-const domain_x: f64 = 1.0;
-const domain_y: f64 = 1.0;
-const domain_z: f64 = 1.0;
-comptime {
-    if (domain_x != 1.0 or domain_y != 1.0 or domain_z != 1.0) {
-        @compileError("spectral.Grid, the diagnostics and the .vtr output assume the unit cube");
-    }
-}
+const domain_x: f64 = @as(f64, @floatFromInt(box_elements[0])) / elements_per_unit;
+const domain_y: f64 = @as(f64, @floatFromInt(box_elements[1])) / elements_per_unit;
+const domain_z: f64 = @as(f64, @floatFromInt(box_elements[2])) / elements_per_unit;
+const domain = [3]f64{ domain_x, domain_y, domain_z };
 const two_pi: f64 = 2.0 * std.math.pi;
 // Upper bound on fixed RK4 substeps per output interval, far above the 11 the current mesh needs.
 const max_internal_substeps: f64 = 1.0e6;
 
-const packet_radius: f64 = 0.1;
-const packet_x0: f64 = 0.2;
-const packet_y0: f64 = 0.5;
-const packet_z0: f64 = 0.5;
-const packet_mode_x: f64 = 25.0;
+// The packet is long in x and wide in y and z so that its momentum is sharp enough for almost
+// all of it to fall inside the crystal's band gap.
+const packet_radius_x: f64 = 0.4;
+const packet_radius_yz: f64 = 0.25;
+const packet_x0: f64 = 0.9;
+const packet_y0: f64 = 0.5 * domain_y;
+const packet_z0: f64 = 0.5 * domain_z;
+// Wavelengths per box length; whole numbers keep the phase continuous across the periodic faces.
+// k = 2 pi * 63 / 3.6 = 110 is a 10.5 eV electron, in the middle of the band gap.
+const packet_mode_x: f64 = 63.0;
 const packet_mode_y: f64 = 0.0;
 const packet_mode_z: f64 = 0.0;
-const packet_kx: f64 = two_pi * packet_mode_x;
-const packet_ky: f64 = two_pi * packet_mode_y;
-const packet_kz: f64 = two_pi * packet_mode_z;
+const packet_kx: f64 = two_pi * packet_mode_x / domain_x;
+const packet_ky: f64 = two_pi * packet_mode_y / domain_y;
+const packet_kz: f64 = two_pi * packet_mode_z / domain_z;
 const packet_group_velocity_x: f64 = packet_kx;
 const packet_wavenumber = @sqrt(packet_kx * packet_kx + packet_ky * packet_ky + packet_kz * packet_kz);
 // |psi|^2 of the packet is Gaussian in k with standard deviation 1 / (sqrt(2) * radius);
 // four of those cover all but a negligible part of the spectrum.
-const packet_wavenumber_halfwidth = 4.0 / (std.math.sqrt2 * packet_radius);
+const packet_wavenumber_halfwidth = 4.0 / (std.math.sqrt2 * @min(packet_radius_x, packet_radius_yz));
 
-const potential_center_x: f64 = 0.5;
-const potential_center_y: f64 = 0.5;
-const potential_center_z: f64 = 0.5;
-const potential_reference_radius: f64 = 0.25;
-const potential_reference_abs: f64 = 5.0e2;
-// Coulomb strength g of V(r) = -g / sqrt(r^2 + a^2), fixed by the unsoftened value
-// -potential_reference_abs at potential_reference_radius. With hbar = m = 1 and unit
-// charges, 1 / g is the Bohr radius in domain units.
-const potential_strength = potential_reference_abs * potential_reference_radius;
-const bohr_radius = 1.0 / potential_strength;
-// Softening length a of the core. A nucleus is a point on this scale, so a is purely a
-// numerical cutoff: about one node spacing is the sharpest core the mesh can represent.
-// Scattering with momentum transfer q stays point-like while q * a is below about 0.3.
-const potential_core_radius: f64 = 0.006;
-const potential_core_radius2 = potential_core_radius * potential_core_radius;
-const center_potential_abs = potential_strength / potential_core_radius;
+// Crystal: a slab of a simple cubic lattice, one atom at the center of each cell of width
+// lattice_constant. It repeats without a seam across the periodic y and z faces and leaves
+// vacuum in front of and behind it in x, where the packet starts and leaves.
+const atoms_per_unit: usize = 20;
+const crystal_first_layer: usize = 40; // empty cells between x = 0 and the crystal
+const crystal_layers: usize = 16;
+const lattice_constant = 1.0 / @as(f64, @floatFromInt(atoms_per_unit));
+const elements_per_cell = elements_per_unit / atoms_per_unit;
+const box_cells = [3]usize{ box_elements[0] / elements_per_cell, box_elements[1] / elements_per_cell, box_elements[2] / elements_per_cell };
+const atom_count = crystal_layers * box_cells[1] * box_cells[2];
+const crystal_x_min = @as(f64, @floatFromInt(crystal_first_layer)) * lattice_constant;
+const crystal_x_max = @as(f64, @floatFromInt(crystal_first_layer + crystal_layers)) * lattice_constant;
+comptime {
+    // Nuclei must sit on element corners: the mesh is finest there, and every atom then
+    // sees the same nodes, so the discrete crystal is as periodic as the real one.
+    if (elements_per_unit % (2 * atoms_per_unit) != 0) {
+        @compileError("2 * atoms_per_unit must divide elements_per_unit");
+    }
+    if (box_elements[1] % elements_per_cell != 0 or box_elements[2] % elements_per_cell != 0) {
+        @compileError("the box must be a whole number of lattice cells wide in y and z");
+    }
+    if (crystal_layers == 0 or (crystal_first_layer + crystal_layers) * elements_per_cell > box_elements[0]) {
+        @compileError("the crystal must have at least one layer and fit in the box");
+    }
+}
+
+// Each atom is a neutral ground-state hydrogen atom, seen by the electron as the static
+// potential V(r) = -g (1/r + g) exp(-2 g r) of its proton and electron cloud. With
+// hbar = m = 1 and unit charges the strength g is the inverse Bohr radius. Bare nuclei
+// would not do: the potential of a lattice of net charges diverges.
+const bohr_radius: f64 = 0.008;
+const potential_strength = 1.0 / bohr_radius;
+// V is infinite at a nucleus, so the mesh node there needs a finite stand-in. This value was
+// calibrated against converged spectral solutions with the exact potential for packets at
+// k = 104, 110, 117 and 157 (see AGENTS.md).
+// Making the integral of V exact instead (-2.5e5) makes the atoms far too strong.
+const nucleus_potential: f64 = -1.70e5;
+comptime {
+    if (fem_order != 4 or elements_per_unit != 40 or bohr_radius != 0.008 or packet_wavenumber < 104.0 or packet_wavenumber > 158.0) {
+        @compileError("nucleus_potential must be recalibrated for this mesh, atom size or packet energy");
+    }
+}
+// exp(-2 g r) is below 1e-15 beyond this distance.
+const atom_cutoff_radius = 17.5 * bohr_radius;
+// Two points closer than this are the same mesh node.
+const node_tolerance: f64 = 1.0e-9;
 
 // Mesh resolution of the incident packet and of the fastest oscillation inside the well.
-const node_spacing = domain_x / @as(f64, @floatFromInt(nodes_per_axis));
+const node_spacing = 1.0 / @as(f64, @floatFromInt(@as(usize, @intCast(fem_order)) * elements_per_unit));
 const packet_nodes_per_wavelength = two_pi / (packet_wavenumber * node_spacing);
-const core_wavenumber = @sqrt(packet_wavenumber * packet_wavenumber + 2.0 * center_potential_abs);
-const core_nodes_per_wavelength = two_pi / (core_wavenumber * node_spacing);
 
 // Cubic elements: scattered waves travel in every direction, so resolve all axes equally.
 const inline_mesh = std.fmt.comptimePrint(
@@ -90,7 +120,7 @@ const inline_mesh = std.fmt.comptimePrint(
     \\sx = {d}
     \\sy = {d}
     \\sz = {d}
-, .{ elements_per_axis, elements_per_axis, elements_per_axis, domain_x, domain_y, domain_z });
+, .{ box_elements[0], box_elements[1], box_elements[2], domain_x, domain_y, domain_z });
 
 const Diagnostics = struct {
     norm: f64,
@@ -101,6 +131,8 @@ const Diagnostics = struct {
     sigma_y: f64,
     sigma_z: f64,
     peak_amp: f64,
+    in_crystal: f64, // probability of being between the crystal faces
+    beyond_crystal: f64, // probability of being behind the crystal, up to the end of the box
 };
 
 /// Returns the square of a scalar value.
@@ -134,42 +166,52 @@ fn circularMeanCoord(sum_sin: f64, sum_cos: f64, length: f64) f64 {
     return if (coord >= length) coord - length else coord;
 }
 
-/// Computes the squared minimum-image distance from a point to the potential center.
-fn radius2FromPoint(x: ?*const cm.CMFEM_Vector) f64 {
-    const xcoord = pointCoord(x, 0);
-    const ycoord = pointCoord(x, 1);
-    const zcoord = pointCoord(x, 2);
-    return sqr(periodicOffset(xcoord, potential_center_x, domain_x)) +
-        sqr(periodicOffset(ycoord, potential_center_y, domain_y)) +
-        sqr(periodicOffset(zcoord, potential_center_z, domain_z));
+/// Returns the center of lattice cell i along any axis.
+fn latticeSite(i: usize) f64 {
+    return (@as(f64, @floatFromInt(i)) + 0.5) * lattice_constant;
 }
 
-/// Evaluates the attractive Coulomb potential with a softened core.
-fn potentialAtPoint(x: ?*const cm.CMFEM_Vector) f64 {
-    return -potential_strength / @sqrt(radius2FromPoint(x) + potential_core_radius2);
+/// Sums the potentials of all atoms at a point, or returns null at a nucleus.
+fn crystalPotential(x: f64, y: f64, z: f64) ?f64 {
+    const cutoff2 = sqr(atom_cutoff_radius);
+    var sum: f64 = 0.0;
+    for (crystal_first_layer..crystal_first_layer + crystal_layers) |i| {
+        const dx2 = sqr(periodicOffset(x, latticeSite(i), domain_x));
+        if (dx2 > cutoff2) continue;
+        for (0..box_cells[1]) |j| {
+            const dxy2 = dx2 + sqr(periodicOffset(y, latticeSite(j), domain_y));
+            if (dxy2 > cutoff2) continue;
+            for (0..box_cells[2]) |k| {
+                const r2 = dxy2 + sqr(periodicOffset(z, latticeSite(k), domain_z));
+                if (r2 > cutoff2) continue;
+                const r = @sqrt(r2);
+                if (r < node_tolerance) return null;
+                sum -= potential_strength * (1.0 / r + potential_strength) * @exp(-2.0 * potential_strength * r);
+            }
+        }
+    }
+    return sum;
 }
 
-/// Returns the radius around the potential center inside which the local wavelength
-/// has fewer than min_nodes_per_wavelength nodes (zero when the whole well is resolved).
-fn underResolvedCoreRadius() f64 {
-    const resolvable_wavenumber = two_pi / (min_nodes_per_wavelength * node_spacing);
-    const excess = sqr(resolvable_wavenumber) - sqr(packet_wavenumber);
-    if (excess <= 0.0) {
-        return std.math.inf(f64);
+/// Samples the crystal potential at the nodes, using nucleus_potential at the nuclei.
+fn sampleCrystalPotential(potential: []f64, x: []const f64, y: []const f64, z: []const f64) !void {
+    var nucleus_count: usize = 0;
+    for (potential, x, y, z) |*value, xi, yi, zi| {
+        value.* = crystalPotential(xi, yi, zi) orelse at_nucleus: {
+            nucleus_count += 1;
+            break :at_nucleus nucleus_potential;
+        };
     }
-
-    // The local wavenumber is sqrt(k^2 + 2 g / sqrt(r^2 + a^2)).
-    const soft_radius = 2.0 * potential_strength / excess;
-    if (soft_radius <= potential_core_radius) {
-        return 0.0;
+    if (nucleus_count != atom_count) {
+        std.debug.print("ERROR: {} of {} nuclei lie on mesh nodes\n", .{ nucleus_count, atom_count });
+        return error.SetupFailed;
     }
-    return @sqrt(sqr(soft_radius) - potential_core_radius2);
 }
 
 /// Returns the first element stop band k = m * pi / H that falls inside the incident
 /// packet's wavenumber range, or null when the spectrum avoids all of them.
 fn stopBandInPacketSpectrum() ?f64 {
-    const element_width = domain_x / @as(f64, @floatFromInt(elements_per_axis << base_uniform_refs));
+    const element_width = 1.0 / @as(f64, @floatFromInt(elements_per_unit));
     const k_min = packet_wavenumber - packet_wavenumber_halfwidth;
     const k_max = packet_wavenumber + packet_wavenumber_halfwidth;
     var m: usize = 1;
@@ -182,15 +224,19 @@ fn stopBandInPacketSpectrum() ?f64 {
     return null;
 }
 
+/// Evaluates the Gaussian envelope of the initial wave packet.
+fn packetEnvelope(x: f64, y: f64, z: f64) f64 {
+    const longitudinal = sqr(periodicOffset(x, packet_x0, domain_x) / packet_radius_x);
+    const transverse = (sqr(periodicOffset(y, packet_y0, domain_y)) + sqr(periodicOffset(z, packet_z0, domain_z))) / sqr(packet_radius_yz);
+    return @exp(-0.5 * (longitudinal + transverse));
+}
+
 /// Evaluates the real part of the initial Gaussian wave packet.
 fn packetRealAtPoint(x: ?*const cm.CMFEM_Vector) f64 {
     const xcoord = pointCoord(x, 0);
     const ycoord = pointCoord(x, 1);
     const zcoord = pointCoord(x, 2);
-    const r2 = sqr(periodicOffset(xcoord, packet_x0, domain_x)) +
-        sqr(periodicOffset(ycoord, packet_y0, domain_y)) +
-        sqr(periodicOffset(zcoord, packet_z0, domain_z));
-    const envelope = @exp(-r2 / (2.0 * packet_radius * packet_radius));
+    const envelope = packetEnvelope(xcoord, ycoord, zcoord);
     const phase = packet_kx * xcoord + packet_ky * ycoord + packet_kz * zcoord;
     return envelope * @cos(phase);
 }
@@ -200,10 +246,7 @@ fn packetImagAtPoint(x: ?*const cm.CMFEM_Vector) f64 {
     const xcoord = pointCoord(x, 0);
     const ycoord = pointCoord(x, 1);
     const zcoord = pointCoord(x, 2);
-    const r2 = sqr(periodicOffset(xcoord, packet_x0, domain_x)) +
-        sqr(periodicOffset(ycoord, packet_y0, domain_y)) +
-        sqr(periodicOffset(zcoord, packet_z0, domain_z));
-    const envelope = @exp(-r2 / (2.0 * packet_radius * packet_radius));
+    const envelope = packetEnvelope(xcoord, ycoord, zcoord);
     const phase = packet_kx * xcoord + packet_ky * ycoord + packet_kz * zcoord;
     return envelope * @sin(phase);
 }
@@ -236,12 +279,6 @@ fn packetRealCallback(x: ?*const cm.CMFEM_Vector, context: ?*anyopaque) callconv
 fn packetImagCallback(x: ?*const cm.CMFEM_Vector, context: ?*anyopaque) callconv(.c) f64 {
     _ = context;
     return packetImagAtPoint(x);
-}
-
-/// C callback that exposes the potential to MFEM.
-fn potentialCallback(x: ?*const cm.CMFEM_Vector, context: ?*anyopaque) callconv(.c) f64 {
-    _ = context;
-    return potentialAtPoint(x);
 }
 
 /// Assembles the row-sum lumped mass: entry i is the integral of basis function i.
@@ -313,7 +350,7 @@ const Simulation = struct {
     // One Hamiltonian channel per component of psi. A partially assembled form keeps
     // mutable work vectors, so each thread needs its own form and buffers.
     real_part: Channel,
-    imag_part: Channel,
+    imag_part: ?Channel, // only for the cpu backend; the startup check reuses real_part
     mass_diag: *cm.CMFEM_Vector,
     mass: []f64,
     inv_mass: []f64,
@@ -336,10 +373,11 @@ const Simulation = struct {
     output_enabled: bool = true,
     all_fields: bool = false,
     warned_serial: bool = false,
+    setup_released: bool = false,
     ndofs: usize,
 
     /// Workgroups for the grid kernels: 64-wide rows in x, one group per (y, z) pair.
-    const gpu_groups = [_]u32{ (Grid.n + 63) / 64, Grid.n, Grid.n };
+    const gpu_groups = [_]u32{ (Grid.n[0] + 63) / 64, Grid.n[1], Grid.n[2] };
 
     /// Stiffness operator plus input/output buffers for one component of psi.
     const Channel = struct {
@@ -377,7 +415,7 @@ const Simulation = struct {
     };
 
     /// Creates all mesh, FEM, operator, state, and output resources.
-    fn init(io: std.Io, gpa: std.mem.Allocator) !Simulation {
+    fn init(io: std.Io, gpa: std.mem.Allocator, backend: Backend) !Simulation {
         std.debug.print("\n3D Schrödinger FEM setup:\n", .{});
         var setup_timer = SetupTimer.init(io);
 
@@ -386,9 +424,6 @@ const Simulation = struct {
         errdefer cm.CMFEM_Mesh_Delete(mesh);
         cm.CMFEM_Mesh_Load(mesh, inline_mesh, 1, 0, 0);
 
-        for (0..base_uniform_refs) |_| {
-            cm.CMFEM_Mesh_UniformRefinement(mesh);
-        }
         setup_timer.print("base mesh");
 
         // Convert opposite cube faces to periodic identifications.
@@ -416,8 +451,6 @@ const Simulation = struct {
         // Prepare coefficient objects shared by operator assembly and projections.
         const one = cm.CMFEM_ConstantCoefficient_New(1.0) orelse return error.SetupFailed;
         defer cm.CMFEM_ConstantCoefficient_Delete(one);
-        const potential_coef = cm.CMFEM_FunctionCoefficient_New(potentialCallback, null) orelse return error.SetupFailed;
-        defer cm.CMFEM_FunctionCoefficient_Delete(potential_coef);
         const x_coef = cm.CMFEM_FunctionCoefficient_New(xCoordCallback, null) orelse return error.SetupFailed;
         defer cm.CMFEM_FunctionCoefficient_Delete(x_coef);
         const y_coef = cm.CMFEM_FunctionCoefficient_New(yCoordCallback, null) orelse return error.SetupFailed;
@@ -451,11 +484,12 @@ const Simulation = struct {
             domain_x * domain_y * domain_z,
         });
 
-        // Assemble the time-independent kinetic operator, once per thread.
+        // Assemble the time-independent kinetic operator, once per thread that applies it.
+        // Each one takes gigabytes.
         var real_part = try Channel.init(fes, ndofs);
         errdefer real_part.deinit();
-        var imag_part = try Channel.init(fes, ndofs);
-        errdefer imag_part.deinit();
+        var imag_part: ?Channel = if (backend == .cpu) try Channel.init(fes, ndofs) else null;
+        errdefer if (imag_part) |*channel| channel.deinit();
         setup_timer.print("stiffness operators");
 
         // Without constrained dofs a grid function's entries are its true dofs, so
@@ -464,14 +498,7 @@ const Simulation = struct {
         defer cm.CMFEM_GridFunction_Delete(nodal_gf);
         const nodal = gridFunctionData(nodal_gf);
 
-        // Sample the potential at the nodes. With the lumped mass this makes the
-        // potential term diagonal, using the same quadrature as the mass itself.
-        const potential = try gpa.alloc(f64, ndofs);
-        errdefer gpa.free(potential);
-        cm.CMFEM_GridFunction_ProjectCoefficientFc(nodal_gf, potential_coef);
-        @memcpy(potential, nodal);
-
-        // Project physical coordinates once for the diagnostics.
+        // Project the physical coordinates of the nodes.
         const x_coord = try gpa.alloc(f64, ndofs);
         errdefer gpa.free(x_coord);
         const y_coord = try gpa.alloc(f64, ndofs);
@@ -484,6 +511,12 @@ const Simulation = struct {
         @memcpy(y_coord, nodal);
         cm.CMFEM_GridFunction_ProjectCoefficientFc(nodal_gf, z_coef);
         @memcpy(z_coord, nodal);
+
+        // Sample the potential at the nodes. With the lumped mass this makes the
+        // potential term diagonal, using the same quadrature as the mass itself.
+        const potential = try gpa.alloc(f64, ndofs);
+        errdefer gpa.free(potential);
+        try sampleCrystalPotential(potential, x_coord, y_coord, z_coord);
 
         const prob = try gpa.alloc(f64, ndofs);
         errdefer gpa.free(prob);
@@ -509,7 +542,7 @@ const Simulation = struct {
         };
     }
 
-    /// Releases the MFEM and output resources owned by the simulation.
+    /// Releases the resources owned by the simulation.
     fn deinit(self: *Simulation) void {
         a.N_VKernelDestroy_Vulkan(self.density_kernel);
         a.N_VKernelDestroy_Vulkan(self.h_kernel);
@@ -518,15 +551,23 @@ const Simulation = struct {
         a.N_VDestroy(self.gpu_potential);
         self.gpa.free(self.grid_mass);
         self.gpa.free(self.grid_potential);
-        self.gpa.free(self.permutation);
         self.gpa.free(self.prob);
+        self.releaseSetupData();
+    }
+
+    /// Frees the MFEM objects and MFEM-ordered fields, several gigabytes on the current mesh.
+    /// After setup only the cpu backend still needs them.
+    fn releaseSetupData(self: *Simulation) void {
+        if (self.setup_released) return;
+        self.setup_released = true;
+        self.gpa.free(self.permutation);
         self.gpa.free(self.z_coord);
         self.gpa.free(self.y_coord);
         self.gpa.free(self.x_coord);
         self.gpa.free(self.potential);
         self.gpa.free(self.inv_mass);
         cm.CMFEM_Vector_Delete(self.mass_diag);
-        self.imag_part.deinit();
+        if (self.imag_part) |*channel| channel.deinit();
         self.real_part.deinit();
         cm.CMFEM_FiniteElementSpace_Delete(self.fes);
         cm.CMFEM_H1FeCollection_Delete(self.fec);
@@ -581,7 +622,7 @@ const Simulation = struct {
         defer self.gpa.free(seen);
         @memset(seen, false);
         for (self.x_coord, self.y_coord, self.z_coord, 0..) |x, y, z, i| {
-            const j = try self.grid.axisIndex(x) + Grid.n * ((try self.grid.axisIndex(y)) + Grid.n * (try self.grid.axisIndex(z)));
+            const j = try self.grid.axisIndex(0, x) + Grid.n[0] * ((try self.grid.axisIndex(1, y)) + Grid.n[1] * (try self.grid.axisIndex(2, z)));
             if (seen[j]) return error.NonBijectivePermutation;
             seen[j] = true;
             self.permutation[i] = j;
@@ -624,7 +665,7 @@ const Simulation = struct {
 
     fn applyGpu(self: *Simulation, input: a.N_Vector, output: a.N_Vector) !void {
         var bindings = [_]a.N_Vector{ input, self.gpu_potential, self.gpu_coefficients, output };
-        const push = [_]u32{ Grid.n, @intCast(fem_order) };
+        const push = [_]u32{ Grid.n[0], Grid.n[1], Grid.n[2], @intCast(fem_order) };
         if (a.N_VKernelRun_Vulkan(self.h_kernel, bindings.len, &bindings, &gpu_groups, &push, @sizeOf(@TypeOf(push)), 8) != 0) return error.KernelFailed;
     }
 
@@ -633,29 +674,34 @@ const Simulation = struct {
     }
 
     fn applyStencil(self: *Simulation, y: []const f64, f: []f64) void {
-        const imag_parallel = self.grid.apply(self.io, y[self.ndofs..], self.grid_potential, f[0..self.ndofs]);
-        const real_parallel = self.grid.apply(self.io, y[0..self.ndofs], self.grid_potential, f[self.ndofs..]);
+        const imag_parallel = self.grid.apply(self.io, 1, y[self.ndofs..], self.grid_potential, f[0..self.ndofs]);
+        const real_parallel = self.grid.apply(self.io, -1, y[0..self.ndofs], self.grid_potential, f[self.ndofs..]);
         if (!imag_parallel or !real_parallel) self.warnSerial();
-        for (f[self.ndofs..]) |*value| value.* = -value.*;
     }
 
     fn applyMfem(self: *Simulation, y: []const f64, f: []f64) void {
-        for (self.permutation, 0..) |j, i| {
-            self.real_part.state[i] = y[j];
-            self.imag_part.state[i] = y[self.ndofs + j];
+        const re = y[0..self.ndofs];
+        const im = y[self.ndofs..];
+        if (self.imag_part) |*imag_part| {
+            var group: std.Io.Group = .init;
+            group.concurrent(self.io, applyMfemChannel, .{ self, imag_part, 1, im, f[0..self.ndofs] }) catch {
+                self.warnSerial();
+                self.applyMfemChannel(imag_part, 1, im, f[0..self.ndofs]);
+            };
+            self.applyMfemChannel(&self.real_part, -1, re, f[self.ndofs..]);
+            // Every task has finished when await returns, even if it reports cancelation.
+            group.await(self.io) catch {};
+        } else {
+            self.applyMfemChannel(&self.real_part, 1, im, f[0..self.ndofs]);
+            self.applyMfemChannel(&self.real_part, -1, re, f[self.ndofs..]);
         }
-        var group: std.Io.Group = .init;
-        group.concurrent(self.io, Channel.applyStiffness, .{&self.imag_part}) catch {
-            self.warnSerial();
-            self.imag_part.applyStiffness();
-        };
-        self.real_part.applyStiffness();
-        // Every task has finished when await returns, even if it reports cancelation.
-        group.await(self.io) catch {};
-        for (self.permutation, 0..) |j, i| {
-            f[j] = self.hamiltonianEntry(i, self.imag_part.kinetic[i], y[self.ndofs + j]);
-            f[self.ndofs + j] = -self.hamiltonianEntry(i, self.real_part.kinetic[i], y[j]);
-        }
+    }
+
+    /// Computes output = sign * H input for one component of psi, in grid order.
+    fn applyMfemChannel(self: *const Simulation, channel: *Channel, sign: f64, input: []const f64, output: []f64) void {
+        for (self.permutation, 0..) |j, i| channel.state[i] = input[j];
+        channel.applyStiffness();
+        for (self.permutation, 0..) |j, i| output[j] = sign * self.hamiltonianEntry(i, channel.kinetic[i], input[j]);
     }
 
     /// Compares the GPU or host stencil with MFEM's collocated operator on a random vector.
@@ -696,8 +742,8 @@ const Simulation = struct {
     fn updateProbabilityDensity(self: *Simulation, state: a.N_Vector) !f64 {
         if (self.backend == .gpu) {
             var bindings = [_]a.N_Vector{ state, self.gpu_density };
-            const push: u32 = Grid.n;
-            if (a.N_VKernelRun_Vulkan(self.density_kernel, 2, &bindings, &gpu_groups, &push, @sizeOf(u32), 2) != 0) return error.KernelFailed;
+            const push = [_]u32{ Grid.n[0], Grid.n[1], Grid.n[2] };
+            if (a.N_VKernelRun_Vulkan(self.density_kernel, 2, &bindings, &gpu_groups, &push, @sizeOf(@TypeOf(push)), 2) != 0) return error.KernelFailed;
             a.N_VCopyFromDevice_Vulkan(self.gpu_density);
             @memcpy(self.prob, a.N_VGetHostArrayPointer_Vulkan(self.gpu_density)[0..self.ndofs]);
         } else {
@@ -714,9 +760,9 @@ const Simulation = struct {
         const peak_amp = try self.updateProbabilityDensity(state);
 
         var norm: f64 = 0;
-        var marginal: [3][Grid.n]f64 = @splat(@splat(0));
+        var marginal: [3][Grid.max_n]f64 = @splat(@splat(0));
         var j: usize = 0;
-        for (0..Grid.n) |z| for (0..Grid.n) |y| for (0..Grid.n) |x| {
+        for (0..Grid.n[2]) |z| for (0..Grid.n[1]) |y| for (0..Grid.n[0]) |x| {
             const weighted = self.grid_mass[j] * self.prob[j];
             norm += weighted;
             marginal[0][x] += weighted;
@@ -730,17 +776,26 @@ const Simulation = struct {
             for (&marginal, 0..) |*axis, d| {
                 var sine: f64 = 0;
                 var cosine: f64 = 0;
-                for (axis, self.grid.coordinates[0..Grid.n]) |weighted, x| {
-                    sine += @sin(two_pi * x) * weighted;
-                    cosine += @cos(two_pi * x) * weighted;
+                for (axis[0..Grid.n[d]], self.grid.coordinates[0..Grid.n[d]]) |weighted, x| {
+                    sine += @sin(two_pi * x / domain[d]) * weighted;
+                    cosine += @cos(two_pi * x / domain[d]) * weighted;
                 }
-                means[d] = circularMeanCoord(sine, cosine, 1);
+                means[d] = circularMeanCoord(sine, cosine, domain[d]);
                 var variance: f64 = 0;
-                for (axis, self.grid.coordinates[0..Grid.n]) |weighted, x| variance += sqr(periodicOffset(x, means[d], 1)) * weighted;
+                for (axis[0..Grid.n[d]], self.grid.coordinates[0..Grid.n[d]]) |weighted, x| variance += sqr(periodicOffset(x, means[d], domain[d])) * weighted;
                 widths[d] = @sqrt(variance / norm);
             }
         }
-        return .{ .norm = norm, .x_mean = means[0], .y_mean = means[1], .z_mean = means[2], .sigma_x = widths[0], .sigma_y = widths[1], .sigma_z = widths[2], .peak_amp = peak_amp };
+        var in_crystal: f64 = 0;
+        var beyond_crystal: f64 = 0;
+        for (marginal[0][0..Grid.n[0]], self.grid.coordinates[0..Grid.n[0]]) |weighted, x| {
+            if (x >= crystal_x_max) {
+                beyond_crystal += weighted;
+            } else if (x >= crystal_x_min) {
+                in_crystal += weighted;
+            }
+        }
+        return .{ .in_crystal = in_crystal, .beyond_crystal = beyond_crystal, .norm = norm, .x_mean = means[0], .y_mean = means[1], .z_mean = means[2], .sigma_x = widths[0], .sigma_y = widths[1], .sigma_z = widths[2], .peak_amp = peak_amp };
     }
 
     /// Returns entry i of H psi = M^-1 (0.5 K psi) + V psi, given (K psi)_i.
@@ -759,11 +814,8 @@ const Simulation = struct {
     /// backend, otherwise the host stencil, which checkOperator has matched to MFEM.
     fn applyRealHamiltonian(self: *Simulation, input: []const f64, output: []f64) void {
         if (self.backend == .cpu) {
-            const channel = &self.real_part;
-            for (self.permutation, 0..) |j, i| channel.state[i] = input[j];
-            channel.applyStiffness();
-            for (self.permutation, 0..) |j, i| output[j] = self.hamiltonianEntry(i, channel.kinetic[i], input[j]);
-        } else if (!self.grid.apply(self.io, input, self.grid_potential, output)) {
+            self.applyMfemChannel(&self.real_part, 1, input, output);
+        } else if (!self.grid.apply(self.io, 1, input, self.grid_potential, output)) {
             self.warnSerial();
         }
     }
@@ -814,7 +866,7 @@ const Simulation = struct {
         if (!self.output_enabled) return;
         const names = [_][]const u8{ "probability_density", "psi_real", "psi_imag", "potential" };
         const field_count: usize = if (self.all_fields) names.len else 1;
-        const points = (Grid.n + 1) * (Grid.n + 1) * (Grid.n + 1);
+        const points = (Grid.n[0] + 1) * (Grid.n[1] + 1) * (Grid.n[2] + 1);
         const values = try self.gpa.alloc(f32, field_count * points);
         defer self.gpa.free(values);
         var arrays: [names.len]vtu.DataArray = undefined;
@@ -838,7 +890,7 @@ const Simulation = struct {
         // (including one left by an earlier run) never sees a partly written file.
         {
             errdefer std.Io.Dir.cwd().deleteFile(self.io, tmp_path) catch {};
-            try vtu.writeVtr(self.gpa, self.io, tmp_path, .{ .x = &self.grid.coordinates, .y = &self.grid.coordinates, .z = &self.grid.coordinates }, arrays[0..field_count], .rawbinary);
+            try vtu.writeVtr(self.gpa, self.io, tmp_path, .{ .x = self.grid.coordinates[0 .. Grid.n[0] + 1], .y = self.grid.coordinates[0 .. Grid.n[1] + 1], .z = self.grid.coordinates[0 .. Grid.n[2] + 1] }, arrays[0..field_count], .rawbinary);
         }
         try std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), path, self.io);
         const pvd = try std.Io.Dir.cwd().createFile(self.io, "schrodinger3d/schrodinger3d.pvd.tmp", .{});
@@ -857,12 +909,13 @@ const Simulation = struct {
     }
 };
 
-/// Copies a grid-order field onto the (n+1)^3 output points, repeating the periodic faces at 1.
+/// Copies a grid-order field onto the output points, repeating the periodic faces.
 fn closePeriodicBox(out: []f32, field: []const f64) void {
     const n = Grid.n;
-    const size = n + 1;
-    for (0..size) |z| for (0..size) |y| for (0..size) |x| {
-        out[x + size * (y + size * z)] = @floatCast(field[x % n + n * (y % n + n * (z % n))]);
+    var i: usize = 0;
+    for (0..n[2] + 1) |z| for (0..n[1] + 1) |y| for (0..n[0] + 1) |x| {
+        out[i] = @floatCast(field[x % n[0] + n[0] * (y % n[1] + n[1] * (z % n[2]))]);
+        i += 1;
     };
 }
 
@@ -963,12 +1016,12 @@ pub fn main(init: std.process.Init) !void {
     defer _ = a.SUNContext_Free(&sunctx);
 
     // Build FEM data structures and seed ARKODE's state vector.
-    var simulation = try Simulation.init(init.io, init.gpa);
+    var simulation = try Simulation.init(init.io, init.gpa, backend);
     defer simulation.deinit();
     simulation.output_enabled = output_enabled;
     simulation.all_fields = all_fields;
     try simulation.configure(backend, sunctx);
-    const sunvec_y = (if (backend == .gpu) a.N_VNew_Vulkan(@intCast(2 * simulation.ndofs), sunctx) else a.N_VNew_Serial(@intCast(2 * simulation.ndofs), sunctx)) orelse return error.SetupFailed;
+    const sunvec_y = (if (backend == .gpu) a.N_VNew_Vulkan(@intCast(2 * simulation.ndofs), sunctx) else a.N_VNew_Pthreads(@intCast(2 * simulation.ndofs), vector_threads, sunctx)) orelse return error.SetupFailed;
     defer a.N_VDestroy(sunvec_y);
     try simulation.initializeState(sunvec_y);
 
@@ -976,6 +1029,8 @@ pub fn main(init: std.process.Init) !void {
     // The stiffest modes scale like 1/h^2, so the step follows the mesh automatically.
     const dTout = (Tf - T0) / @as(f64, @floatFromInt(Nt));
     const spectral_radius = try simulation.estimateSpectralRadius();
+    const mesh_elements = cm.CMFEM_Mesh_GetNE(simulation.mesh);
+    if (backend != .cpu) simulation.releaseSetupData();
     const stable_step = time_step_safety * rk4_imag_stability_limit / spectral_radius;
     const substeps_needed = @ceil(dTout / stable_step);
     if (!(substeps_needed <= max_internal_substeps)) {
@@ -986,16 +1041,19 @@ pub fn main(init: std.process.Init) !void {
     const hfixed = dTout / @as(f64, @floatFromInt(internal_substeps));
 
     // Report the run configuration before configuring the time integrator.
-    std.debug.print("\n3D Schrödinger FEM simulation on a unit cube:\n", .{});
-    std.debug.print("    FE space = H1 order {}, nodes per axis = {}, true dofs = {}, timesteps = {}\n", .{
+    std.debug.print("\n3D Schrödinger FEM simulation in a {d:.2} x {d:.2} x {d:.2} periodic box:\n", .{ domain_x, domain_y, domain_z });
+    std.debug.print("    FE space = H1 order {}, nodes = {} x {} x {}, true dofs = {}, timesteps = {}\n", .{
         fem_order,
-        nodes_per_axis,
+        Grid.n[0],
+        Grid.n[1],
+        Grid.n[2],
         simulation.ndofs,
         Nt,
     });
-    std.debug.print("    mesh elements = {}\n", .{cm.CMFEM_Mesh_GetNE(simulation.mesh)});
-    std.debug.print("    packet radius = {d:.3}, center = ({d:.3}, {d:.3}, {d:.3})\n", .{
-        packet_radius,
+    std.debug.print("    mesh elements = {}\n", .{mesh_elements});
+    std.debug.print("    packet radius = {d:.3} (x), {d:.3} (y, z), center = ({d:.3}, {d:.3}, {d:.3})\n", .{
+        packet_radius_x,
+        packet_radius_yz,
         packet_x0,
         packet_y0,
         packet_z0,
@@ -1006,27 +1064,25 @@ pub fn main(init: std.process.Init) !void {
         packet_kz,
     });
     std.debug.print("    initial packet phase = exp(i k.x), continuum free-packet x velocity ~= {d:.3}\n", .{packet_group_velocity_x});
-    std.debug.print("    potential: V(x,y,z) = -g/sqrt(r^2 + a^2), center = ({d:.3}, {d:.3}, {d:.3})\n", .{
-        potential_center_x,
-        potential_center_y,
-        potential_center_z,
+    std.debug.print("    crystal: simple cubic, {} x {} x {} hydrogen atoms, x = {d:.3} to {d:.3}\n", .{
+        crystal_layers,
+        box_cells[1],
+        box_cells[2],
+        crystal_x_min,
+        crystal_x_max,
     });
-    std.debug.print("    g = {e:.6}, a = {e:.6}, V(r=0.25) = {e:.6}, V(r=0) = {e:.6}\n", .{
+    std.debug.print("    lattice constant = {d:.4} = {d:.2} Bohr radii = {d:.2} packet wavelengths\n", .{
+        lattice_constant,
+        lattice_constant / bohr_radius,
+        lattice_constant * packet_wavenumber / two_pi,
+    });
+    std.debug.print("    atom: V(r) = -g (1/r + g) exp(-2 g r), g = {d:.3}, node value at nuclei = {e:.4}\n", .{
         potential_strength,
-        potential_core_radius,
-        -potential_strength / @sqrt(potential_reference_radius * potential_reference_radius + potential_core_radius2),
-        -center_potential_abs,
+        nucleus_potential,
     });
-    std.debug.print("    Bohr radius 1/g = {e:.3}, softening a = {d:.2} node spacings\n", .{
-        bohr_radius,
-        potential_core_radius / node_spacing,
-    });
-    std.debug.print("    nodes per wavelength: incident packet = {d:.2}, potential center = {d:.2}\n", .{
-        packet_nodes_per_wavelength,
-        core_nodes_per_wavelength,
-    });
+    std.debug.print("    nodes per wavelength: incident packet = {d:.2}\n", .{packet_nodes_per_wavelength});
     if (stopBandInPacketSpectrum()) |band| {
-        std.debug.print("    WARNING: element stop band at k = {d:.1} lies inside the packet spectrum [{d:.1}, {d:.1}], change elements_per_axis\n", .{
+        std.debug.print("    WARNING: element stop band at k = {d:.1} lies inside the packet spectrum [{d:.1}, {d:.1}], change elements_per_unit\n", .{
             band,
             packet_wavenumber - packet_wavenumber_halfwidth,
             packet_wavenumber + packet_wavenumber_halfwidth,
@@ -1034,12 +1090,6 @@ pub fn main(init: std.process.Init) !void {
     }
     if (packet_nodes_per_wavelength < min_nodes_per_wavelength) {
         std.debug.print("    WARNING: incident packet has fewer than {d:.1} nodes per wavelength, expect mesh artifacts\n", .{min_nodes_per_wavelength});
-    } else if (core_nodes_per_wavelength < min_nodes_per_wavelength) {
-        // Only a small ball around the nucleus is affected, which limits the damage to large deflections.
-        std.debug.print("    note: fewer than {d:.1} nodes per wavelength within r < {d:.4} of the potential center, wide-angle scattering is approximate\n", .{
-            min_nodes_per_wavelength,
-            underResolvedCoreRadius(),
-        });
     }
     std.debug.print("    ARKODE method = explicit classical RK4 (ERK), spectral radius of H ~= {e:.4}\n", .{spectral_radius});
     std.debug.print("    internal fixed substeps per output step = {}, step = {e:.4}\n", .{ internal_substeps, hfixed });
@@ -1148,6 +1198,11 @@ pub fn main(init: std.process.Init) !void {
     ARKStepStats(arkode_mem.?);
     std.debug.print("    Expected steps = {} ({} outputs x {} substeps)\n", .{ frames * internal_substeps, frames, internal_substeps });
     if (simulation.output_enabled) std.debug.print("Wrote ParaView output under schrodinger3d/\n", .{});
+    std.debug.print("Probability before / inside / beyond the crystal: {d:.5} / {d:.5} / {d:.5}\n", .{
+        diagnostics.norm - diagnostics.in_crystal - diagnostics.beyond_crystal,
+        diagnostics.in_crystal,
+        diagnostics.beyond_crystal,
+    });
     std.debug.print("Final packet center: ({d:.6}, {d:.6}, {d:.6}), norm = {d:.6}\n\n", .{
         diagnostics.x_mean,
         diagnostics.y_mean,

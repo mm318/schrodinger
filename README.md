@@ -1,7 +1,8 @@
 # Schrodinger
 
-3D time-dependent Schrödinger simulation on a unit cube with a Gaussian wave packet scattering off
-a central attractive Coulomb potential (an electron passing a proton).
+3D time-dependent Schrödinger simulation in a periodic box with a Gaussian wave packet scattering off
+a simple cubic lattice of atoms that it cannot get through (an
+electron reflected by a crystal's band gap).
 
 ![3D Simulation Demo](doc/demo3d.webp)
 
@@ -10,28 +11,33 @@ a central attractive Coulomb potential (an electron passing a proton).
 
 - Evolves a complex wave function `psi(x, y, z, t)` with an order-4 `H1` finite-element
   discretization built on MFEM (Gauss–Lobatto lumped mass and collocated stiffness).
-- Uses a structured `40 × 40 × 40` hexahedral grid (64,000 cubic elements, 160 nodes per axis,
-  4,096,000 unknowns) on `[0, 1]^3`, about 6.4 nodes per packet wavelength.
-- Identifies opposite cube faces periodically in the `x`, `y`, and `z` directions.
-- Uniform refinement of the base grid is disabled in the current configuration
-  (`base_uniform_refs = 0`).
-- Uses an initial Gaussian packet near `(0.2, 0.5, 0.5)` traveling in the positive `x` direction.
-- Uses a soft-core Coulomb potential `V(r) = -g / sqrt(r^2 + a^2)` centered at `(0.5, 0.5, 0.5)`,
-  with `r` the minimum-image distance.
-- The strength is `g = 125` (`V(r = 0.25) ≈ -5.0e2`). With `hbar = m = 1` and unit charges the
-  Bohr radius is `1 / g = 0.008`, so the box is about 66 Å wide and the packet is a 21 eV electron.
-- The softening length `a = 0.006` (about one node spacing) is a numerical cutoff standing in for a
-  point nucleus. Probability scattered into angle `θ` from the incident direction matches a point
-  nucleus within about 16% up to `θ ≈ 18°`; beyond that it is increasingly under-estimated (about
-  40% of the true value at 60°, about 10% straight back).
+- Uses a structured `144 × 48 × 48` hexahedral grid (331,776 cubic elements, `576 × 192 × 192`
+  nodes, 21,233,664 unknowns) on a `3.6 × 1.2 × 1.2` box, about 9 nodes per packet wavelength.
+- Identifies opposite box faces periodically in the `x`, `y`, and `z` directions.
+- Uses an initial Gaussian packet centered at `(0.9, 0.6, 0.6)`, traveling in the positive `x`
+  direction, with radius `0.4` along `x` and `0.25` across it.
+- The crystal is a slab of `16 × 24 × 24` hydrogen atoms on a simple cubic lattice, filling
+  `x = 2.0` to `2.8`. It continues seamlessly through the periodic `y` and `z` faces, with vacuum
+  in front of and behind it.
+- Each atom is neutral and rigid: `V(r) = -g (1/r + g) exp(-2 g r)`, the static potential of a
+  ground-state hydrogen atom. The electron does not excite, polarize or displace the atoms.
+- With `hbar = m = 1` and unit charges the Bohr radius is `1 / g = 0.008`, so the box is about
+  238 × 79 × 79 Å, the packet is a 10.5 eV electron (wavelength 3.8 Å), and the lattice constant
+  `0.05` is 3.3 Å.
+- Rigid atoms absorb nothing, so depth alone does not stop an electron: at most energies it crosses
+  any thickness of a perfect crystal. This packet is tuned to a band gap (about `k = 106` to `115`
+  at normal incidence), where no wave can travel through the lattice and the electron is reflected.
+  The packet is long and wide so that its momentum spread fits in the gap.
+- `V` is infinite at a nucleus, so the mesh node there uses a calibrated value (`-1.70e5`, see
+  `AGENTS.md`). Changing the mesh or Bohr radius requires recalibration (enforced at compile time).
 - Integrates in time with SUNDIALS ARKODE (explicit classical RK4, fixed step sized from the
   estimated spectral radius of the discrete Hamiltonian).
 - Applies the Hamiltonian as one double-precision Vulkan stencil dispatch; ARKODE stage vectors
-  stay on the GPU.
+  stay on the GPU. A vectorized, multithreaded CPU version of the stencil is the fallback.
 - Checks the GPU shader or host stencil against MFEM's collocated partial-assembly operator on a
   random vector at startup (relative tolerance `1e-10`).
 - Writes raw appended Float32 rectilinear `.vtr` files using `vtu-writer`, with periodic faces
-  duplicated at 1.0. The `.pvd` collection is atomically updated after every frame.
+  duplicated. The `.pvd` collection is atomically updated after every frame.
 
 
 ## Build
@@ -75,7 +81,7 @@ Options:
 
 The console shows the norm, packet center, widths, and peak amplitude for each frame.
 
-A full run writes 101 frames (about 1.7 GB, or 6.7 GB with `--all-fields`) to `schrodinger3d/`
+A full run writes 101 frames (about 8.7 GB, or 35 GB with `--all-fields`) to `schrodinger3d/`
 in the current directory, overwriting any earlier frames there. To keep earlier results, run from
 a different directory.
 
