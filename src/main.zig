@@ -465,8 +465,6 @@ const Simulation = struct {
     gpu_density: a.N_Vector = null,
     h_kernel: a.N_VulkanKernel = null,
     density_kernel: a.N_VulkanKernel = null,
-    output_enabled: bool = true,
-    all_fields: bool = false,
     warned_serial: bool = false,
     setup_released: bool = false,
     ndofs: usize,
@@ -510,7 +508,7 @@ const Simulation = struct {
     };
 
     /// Creates all mesh, FEM, operator, state, and output resources.
-    fn init(io: std.Io, gpa: std.mem.Allocator, backend: Backend, mean_free_path: f64, open_ends: bool) !Simulation {
+    fn init(io: std.Io, gpa: std.mem.Allocator, backend: Backend, mean_free_path: f64) !Simulation {
         std.debug.print("\n3D Schrödinger FEM setup:\n", .{});
         var setup_timer = SetupTimer.init(io);
 
@@ -615,9 +613,7 @@ const Simulation = struct {
         errdefer gpa.free(absorption);
         try sampleCrystalFields(potential, absorption, mean_free_path, mass, x_coord, y_coord, z_coord);
         // The strips lie in the vacuum, so their loss never overlaps the crystal's.
-        if (open_ends) for (absorption, x_coord) |*rate, x| {
-            rate.* += openEndRate(x);
-        };
+        for (absorption, x_coord) |*rate, x| rate.* += openEndRate(x);
 
         const prob = try gpa.alloc(f64, ndofs);
         errdefer gpa.free(prob);
@@ -1007,26 +1003,12 @@ const Simulation = struct {
     }
 
     /// Writes a closed periodic box and publishes a complete collection after each frame.
-    /// The density comes from the last computeDiagnostics; the other fields from state.
-    fn save(self: *Simulation, step: usize, time: f64, state: a.N_Vector) !void {
-        if (!self.output_enabled) return;
-        const names = [_][]const u8{ "probability_density", "psi_real", "psi_imag", "potential" };
-        const field_count: usize = if (self.all_fields) names.len else 1;
-        const points = (Grid.n[0] + 1) * (Grid.n[1] + 1) * (Grid.n[2] + 1);
-        const values = try self.gpa.alloc(f32, field_count * points);
-        defer self.gpa.free(values);
-        var arrays: [names.len]vtu.DataArray = undefined;
-        for (arrays[0..field_count], names[0..field_count], 0..) |*array, name, k| {
-            array.* = .{ .name = name, .values = .{ .float32 = values[k * points ..][0..points] } };
-        }
-        closePeriodicBox(values[0..points], self.prob);
-        if (self.all_fields) {
-            if (self.backend == .gpu) a.N_VCopyFromDevice_Vulkan(state);
-            const y = self.hostState(state);
-            closePeriodicBox(values[points..][0..points], y[0..self.ndofs]);
-            closePeriodicBox(values[2 * points ..][0..points], y[self.ndofs..]);
-            closePeriodicBox(values[3 * points ..][0..points], self.grid_potential);
-        }
+    /// The density comes from the last computeDiagnostics.
+    fn save(self: *Simulation, step: usize, time: f64) !void {
+        const density = try self.gpa.alloc(f32, (Grid.n[0] + 1) * (Grid.n[1] + 1) * (Grid.n[2] + 1));
+        defer self.gpa.free(density);
+        closePeriodicBox(density, self.prob);
+        const arrays = [_]vtu.DataArray{.{ .name = "probability_density", .values = .{ .float32 = density } }};
         try std.Io.Dir.cwd().createDirPath(self.io, "schrodinger3d");
         var path_buffer: [128]u8 = undefined;
         const path = try std.fmt.bufPrint(&path_buffer, "schrodinger3d/frame{d:0>4}.vtr", .{step});
@@ -1036,7 +1018,7 @@ const Simulation = struct {
         // (including one left by an earlier run) never sees a partly written file.
         {
             errdefer std.Io.Dir.cwd().deleteFile(self.io, tmp_path) catch {};
-            try vtu.writeVtr(self.gpa, self.io, tmp_path, .{ .x = self.grid.coordinates[0 .. Grid.n[0] + 1], .y = self.grid.coordinates[0 .. Grid.n[1] + 1], .z = self.grid.coordinates[0 .. Grid.n[2] + 1] }, arrays[0..field_count], .rawbinary);
+            try vtu.writeVtr(self.gpa, self.io, tmp_path, .{ .x = self.grid.coordinates[0 .. Grid.n[0] + 1], .y = self.grid.coordinates[0 .. Grid.n[1] + 1], .z = self.grid.coordinates[0 .. Grid.n[2] + 1] }, &arrays, .rawbinary);
         }
         try std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), path, self.io);
         const pvd = try std.Io.Dir.cwd().createFile(self.io, "schrodinger3d/schrodinger3d.pvd.tmp", .{});
@@ -1139,9 +1121,6 @@ const usage = std.fmt.comptimePrint(
     \\  --frames=N                 stop after N of the {d} output intervals
     \\  --mean-free-path=L         distance in angstrom over which absorption leaves 1/e of the electron
     \\                             (default: {d:.1}, from atomic hydrogen; inf turns absorption off)
-    \\  --closed-ends              make the box periodic in x instead of open, so that nothing leaves it
-    \\  --no-output                do not write schrodinger3d/
-    \\  --all-fields               also write psi_real, psi_imag and potential (4x the disk space)
     \\
 , .{ Nt, atomic_mean_free_path / angstrom });
 
@@ -1151,9 +1130,6 @@ pub fn main(init: std.process.Init) !void {
 
     // Parse arguments before the slow setup so mistakes are reported immediately.
     var requested_backend: ?Backend = null;
-    var output_enabled = true;
-    var all_fields = false;
-    var open_ends = true;
     var frames: usize = Nt;
     var mean_free_path: f64 = atomic_mean_free_path;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -1164,12 +1140,6 @@ pub fn main(init: std.process.Init) !void {
             requested_backend = .gpu;
         } else if (std.mem.eql(u8, arg, "--backend=stencil")) {
             requested_backend = .stencil;
-        } else if (std.mem.eql(u8, arg, "--no-output")) {
-            output_enabled = false;
-        } else if (std.mem.eql(u8, arg, "--closed-ends")) {
-            open_ends = false;
-        } else if (std.mem.eql(u8, arg, "--all-fields")) {
-            all_fields = true;
         } else if (std.mem.startsWith(u8, arg, "--mean-free-path=")) {
             mean_free_path = angstrom * (std.fmt.parseFloat(f64, arg["--mean-free-path=".len..]) catch -1.0);
             if (!(mean_free_path > 0.0)) {
@@ -1205,10 +1175,8 @@ pub fn main(init: std.process.Init) !void {
     defer _ = a.SUNContext_Free(&sunctx);
 
     // Build FEM data structures and seed ARKODE's state vector.
-    var simulation = try Simulation.init(init.io, init.gpa, preferred_backend, mean_free_path, open_ends);
+    var simulation = try Simulation.init(init.io, init.gpa, preferred_backend, mean_free_path);
     defer simulation.deinit();
-    simulation.output_enabled = output_enabled;
-    simulation.all_fields = all_fields;
     try simulation.configure(preferred_backend, requested_backend == null, sunctx);
     const backend = simulation.backend;
     const sunvec_y = try newState(backend, 2 * simulation.ndofs, sunctx);
@@ -1273,11 +1241,7 @@ pub fn main(init: std.process.Init) !void {
         mean_free_path / angstrom,
         (crystal_x_max - crystal_x_min) / angstrom,
     });
-    if (open_ends) {
-        std.debug.print("    x ends: open, absorbing strips {d:.2} wide\n", .{open_end_width});
-    } else {
-        std.debug.print("    x ends: periodic\n", .{});
-    }
+    std.debug.print("    x ends: open, absorbing strips {d:.2} wide\n", .{open_end_width});
     std.debug.print("    nodes per wavelength: incident packet = {d:.2}\n", .{packet_nodes_per_wavelength});
     if (stopBandInPacketSpectrum()) |band| {
         std.debug.print("    WARNING: element stop band at k = {d:.1} lies inside the packet spectrum [{d:.1}, {d:.1}], change elements_per_unit\n", .{
@@ -1340,7 +1304,7 @@ pub fn main(init: std.process.Init) !void {
         diagnostics.sigma_z,
         diagnostics.peak_amp,
     });
-    try simulation.save(0, tcur, sunvec_y);
+    try simulation.save(0, tcur);
 
     var losses: Losses = .{};
     var stepping_seconds: f64 = 0;
@@ -1391,7 +1355,7 @@ pub fn main(init: std.process.Init) !void {
         }
 
         const save_start = std.Io.Timestamp.now(init.io, .awake);
-        try simulation.save(step, tcur, sunvec_y);
+        try simulation.save(step, tcur);
         saving_seconds += elapsedSeconds(init.io, save_start);
     }
 
@@ -1400,7 +1364,7 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("-----------------------------------------------------------------------------------------------------------------\n", .{});
     ARKStepStats(arkode_mem.?);
     std.debug.print("    Expected steps = {} ({} outputs x {} substeps)\n", .{ frames * internal_substeps, frames, internal_substeps });
-    if (simulation.output_enabled) std.debug.print("Wrote ParaView output under schrodinger3d/\n", .{});
+    std.debug.print("Wrote ParaView output under schrodinger3d/\n", .{});
     const before_crystal = diagnostics.norm - diagnostics.in_crystal - diagnostics.beyond_crystal;
     std.debug.print("Probability still in the box, before / inside / beyond the crystal: {d:.7} / {d:.7} / {d:.7}\n", .{
         before_crystal,

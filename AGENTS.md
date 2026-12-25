@@ -3,9 +3,9 @@
 ## Validation
 
 Build with `zig build -Doptimize=fast`, with `slangc` on `PATH`. Shaders are compiled and embedded
-during the build; `slangc` is not required at run time. Run from a scratch directory or pass
-`--no-output`, so existing `schrodinger3d/` frames are not overwritten. The program prints its
-diagnostics to stderr.
+during the build; `slangc` is not required at run time. Run from a scratch
+directory, so existing `schrodinger3d/` frames are not overwritten. The program prints its diagnostics
+to stderr.
 
 ### Unit tests
 
@@ -22,16 +22,14 @@ Every run prints these during setup and exits with an error if a limit is exceed
 
 ### Backend agreement
 
-Run `zig-out/bin/schrodinger --backend=B --frames=2 --closed-ends --mean-free-path=inf --no-output` with `B` set to `gpu`, `stencil`,
-and `cpu`. All three must print exactly these diagnostic rows:
+Run `schrodinger --backend=B --frames=2` with `B` set to `gpu`, `stencil` and `cpu`. All three must
+print exactly these diagnostic rows (`cpu` has only been checked for one frame):
 
 ```
     0  0.000000  1.0000000000  1.300000  0.600000  0.600000  0.282843  0.176020  0.176020  2.682049
-    1  0.000210  0.9999999946  1.323087  0.600000  0.600000  0.282843  0.176022  0.176022  2.683851
-    2  0.000420  0.9999999901  1.346174  0.600000  0.600000  0.282843  0.176026  0.176026  2.684274
+    1  0.000210  0.9999651639  1.323111  0.600000  0.600000  0.282768  0.176022  0.176022  2.683851
+    2  0.000420  0.9999479299  1.346208  0.600000  0.600000  0.282732  0.176026  0.176026  2.684274
 ```
-
-With default options all three backends print the same rows too (`cpu` checked for one frame).
 
 Stepping takes about 14 s per output with `gpu`, 32 s with `stencil` and 270 s with `cpu` (MFEM),
 so don't use `cpu` for full runs. A full `stencil` run has not been compared with a full `gpu` run
@@ -44,17 +42,11 @@ on this mesh.
   frame: SUNDIALS remembers the failed allocation, which only shows up in the first step.
 - `--mean-free-path=0.5` must stay stable (59 substeps per output).
 
-### Norm drift
+### Probability balance
 
-Do a full run with `--closed-ends --mean-free-path=inf` and take the largest deviation of the norm (third column) from 1:
-
-```bash
-zig-out/bin/schrodinger --closed-ends --mean-free-path=inf --no-output 2>&1 | tee run.log
-awk '$1 ~ /^[0-9]+$/ && NF == 10 { d = $3 - 1; if (d < 0) d = -d; if (d > m) m = d }
-     END { printf "max |norm - 1| = %.3g\n", m }' run.log
-```
-
-Expected: about `1.3e-7`, limit `1e-5`.
+A full run with default options must end with `Unaccounted probability` near `-2.8e-7`, limit `1e-5`.
+It compares the norm with the losses to the crystal and the ends. Runs of a few frames show about
+`-3e-6`, because the losses at launch change quickly.
 The program itself aborts if the norm exceeds 1.5. The run should report 3,800 steps
 and 15,200 RHS evaluations. On the Radeon 890M (Mesa RADV), a full GPU run takes 25-40 min,
 depending on other load, and needs about 12 GB of free memory during setup and 7 GB after it
