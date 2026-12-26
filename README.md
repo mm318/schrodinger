@@ -53,9 +53,9 @@ zig build -Doptimize=fast run -- --frames=10
 
 Options:
 
-- `--backend=gpu`: Vulkan stencil; the default when the device supports double precision and
+- `--backend=gpu`: Vulkan kernel; the default when the device supports double precision and
   storage buffers of at least 416 MB (software devices such as llvmpipe allow only 134 MB).
-- `--backend=stencil`: the same stencil on the CPU; the default otherwise.
+- `--backend=stencil`: the same operator on the CPU; the default otherwise, about 7 times slower.
 - `--backend=cpu`: MFEM operator, much slower.
 - `--frames=N`: stop after `N` of the 100 output intervals.
 - `--mean-free-path=L`: absorption strength, as a distance in Å; `inf` turns absorption off.

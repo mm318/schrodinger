@@ -461,16 +461,23 @@ const Simulation = struct {
     grid_mass: []f64 = &.{},
     backend: Backend = .cpu,
     gpu_potential: a.N_Vector = null, // potential, then absorption
-    gpu_coefficients: a.N_Vector = null,
+    gpu_weights: a.N_Vector = null,
+    gpu_stages: [2]a.N_Vector = @splat(null), // intermediate stages of a time step
     gpu_density: a.N_Vector = null,
-    h_kernel: a.N_VulkanKernel = null,
+    stage_kernel: a.N_VulkanKernel = null,
     density_kernel: a.N_VulkanKernel = null,
+    rhs_evals: usize = 0, // during time stepping
     warned_serial: bool = false,
     setup_released: bool = false,
     ndofs: usize,
 
-    /// Workgroups for the grid kernels: 64-wide rows in x, one group per (y, z) pair.
-    const gpu_groups = [_]u32{ (Grid.n[0] + 63) / 64, Grid.n[1], Grid.n[2] };
+    /// Workgroups for density.slang: 64-wide rows in x, one group per (y, z) pair.
+    const density_groups = [_]u32{ (Grid.n[0] + 63) / 64, Grid.n[1], Grid.n[2] };
+    /// Workgroups for hamiltonian.slang: 16 elements in x, 4 per z plane, blocks of 16 rows in y.
+    const stage_groups = [_]u32{ (box_elements[0] + 15) / 16, 4 * Grid.n[2], (Grid.n[1] + 15) / 16 };
+    comptime {
+        if (fem_order != 4) @compileError("hamiltonian.slang is written for order-4 elements");
+    }
 
     /// Stiffness operator plus input/output buffers for one component of psi.
     const Channel = struct {
@@ -653,14 +660,16 @@ const Simulation = struct {
     /// Frees the GPU kernels and vectors, whichever of them exist.
     fn releaseGpu(self: *Simulation) void {
         a.N_VKernelDestroy_Vulkan(self.density_kernel);
-        a.N_VKernelDestroy_Vulkan(self.h_kernel);
+        a.N_VKernelDestroy_Vulkan(self.stage_kernel);
         a.N_VDestroy(self.gpu_density);
-        a.N_VDestroy(self.gpu_coefficients);
+        for (self.gpu_stages) |stage| a.N_VDestroy(stage);
+        a.N_VDestroy(self.gpu_weights);
         a.N_VDestroy(self.gpu_potential);
         self.density_kernel = null;
-        self.h_kernel = null;
+        self.stage_kernel = null;
         self.gpu_density = null;
-        self.gpu_coefficients = null;
+        self.gpu_stages = @splat(null);
+        self.gpu_weights = null;
         self.gpu_potential = null;
     }
 
@@ -770,27 +779,42 @@ const Simulation = struct {
         try self.checkOperator(sunctx);
     }
 
-    /// Uploads the potential and stencil coefficients and creates the GPU kernels.
+    /// Uploads the potential and stencil weights and creates the stage vectors and GPU kernels.
     fn setupGpu(self: *Simulation, sunctx: a.SUNContext) !void {
         self.gpu_potential = a.N_VNew_Vulkan(@intCast(2 * self.ndofs), sunctx) orelse return error.SetupFailed;
-        self.gpu_coefficients = a.N_VNew_Vulkan(@intCast(self.grid.coefficients.len), sunctx) orelse return error.SetupFailed;
+        self.gpu_weights = a.N_VNew_Vulkan(@intCast(self.grid.coefficients.len), sunctx) orelse return error.SetupFailed;
+        for (&self.gpu_stages) |*stage| stage.* = a.N_VNew_Vulkan(@intCast(2 * self.ndofs), sunctx) orelse return error.SetupFailed;
         self.gpu_density = a.N_VNew_Vulkan(@intCast(self.ndofs), sunctx) orelse return error.SetupFailed;
         const fields = a.N_VGetHostArrayPointer_Vulkan(self.gpu_potential)[0 .. 2 * self.ndofs];
         @memcpy(fields[0..self.ndofs], self.grid_potential);
         @memcpy(fields[self.ndofs..], self.grid_absorption);
-        @memcpy(a.N_VGetHostArrayPointer_Vulkan(self.gpu_coefficients)[0..self.grid.coefficients.len], &self.grid.coefficients);
+        for (a.N_VGetHostArrayPointer_Vulkan(self.gpu_weights), &self.grid.coefficients) |*weight, c| weight.* = 0.5 * c;
         a.N_VCopyToDevice_Vulkan(self.gpu_potential);
-        a.N_VCopyToDevice_Vulkan(self.gpu_coefficients);
-        const h_bytes align(4) = @embedFile("hamiltonian").*;
-        const d_bytes align(4) = @embedFile("density").*;
-        self.h_kernel = a.N_VKernelCreate_Vulkan(@ptrCast(&h_bytes), h_bytes.len / 4) orelse return error.SetupFailed;
-        self.density_kernel = a.N_VKernelCreate_Vulkan(@ptrCast(&d_bytes), d_bytes.len / 4) orelse return error.SetupFailed;
+        a.N_VCopyToDevice_Vulkan(self.gpu_weights);
+        const stage_bytes align(4) = @embedFile("hamiltonian").*;
+        const density_bytes align(4) = @embedFile("density").*;
+        self.stage_kernel = a.N_VKernelCreate_Vulkan(@ptrCast(&stage_bytes), stage_bytes.len / 4) orelse return error.SetupFailed;
+        self.density_kernel = a.N_VKernelCreate_Vulkan(@ptrCast(&density_bytes), density_bytes.len / 4) orelse return error.SetupFailed;
     }
 
-    fn applyGpu(self: *Simulation, input: a.N_Vector, output: a.N_Vector) !void {
-        var bindings = [_]a.N_Vector{ input, self.gpu_potential, self.gpu_coefficients, output };
-        const push = [_]u32{ Grid.n[0], Grid.n[1], Grid.n[2], @intCast(fem_order) };
-        if (a.N_VKernelRun_Vulkan(self.h_kernel, bindings.len, &bindings, &gpu_groups, &push, @sizeOf(@TypeOf(push)), 8) != 0) return error.KernelFailed;
+    /// Computes output = base + scale * (-i H input - W input). output may be base, but not input.
+    fn applyGpu(self: *Simulation, input: a.N_Vector, base: a.N_Vector, scale: f64, output: a.N_Vector) !void {
+        const Push = extern struct { elements_x: u32, ny: u32, nz: u32, padding: u32 = 0, scale: f64 };
+        const push: Push = .{ .elements_x = box_elements[0], .ny = Grid.n[1], .nz = Grid.n[2], .scale = scale };
+        var bindings = [_]a.N_Vector{ input, self.gpu_potential, self.gpu_weights, base, output };
+        if (a.N_VKernelRun_Vulkan(self.stage_kernel, bindings.len, &bindings, &stage_groups, &push, @sizeOf(Push), 1 << 4) != 0) return error.KernelFailed;
+    }
+
+    /// Advances psi in place by one classical RK4 step of size h. The equation psi' = f(psi) is
+    /// linear and does not depend on time, so the step can be written as
+    /// psi + h f(psi + h/2 f(psi + h/3 f(psi + h/4 f(psi)))), one kernel run per level.
+    fn stepGpu(self: *Simulation, h: f64, psi: a.N_Vector) !void {
+        const stages = self.gpu_stages;
+        try self.applyGpu(psi, psi, h / 4.0, stages[0]);
+        try self.applyGpu(stages[0], psi, h / 3.0, stages[1]);
+        try self.applyGpu(stages[1], psi, h / 2.0, stages[0]);
+        try self.applyGpu(stages[0], psi, h, psi);
+        self.rhs_evals += 4;
     }
 
     fn applyCpu(self: *Simulation, y: []const f64, f: []f64) void {
@@ -848,9 +872,15 @@ const Simulation = struct {
             value.* = @as(f64, @floatFromInt(seed >> 11)) * 0x1p-53 - 0.5;
         }
         if (self.backend == .gpu) {
+            // Update a copy of the input in place, as the last stage of a time step does.
+            const scale = 0.25;
+            const result = self.hostState(output);
+            @memcpy(result, y);
             a.N_VCopyToDevice_Vulkan(input);
-            try self.applyGpu(input, output);
+            a.N_VCopyToDevice_Vulkan(output);
+            try self.applyGpu(input, output, scale, output);
             a.N_VCopyFromDevice_Vulkan(output);
+            for (result, y) |*value, base| value.* = (value.* - base) / scale;
         } else {
             self.applyStencil(y, self.hostState(output));
         }
@@ -873,7 +903,7 @@ const Simulation = struct {
         if (self.backend == .gpu) {
             var bindings = [_]a.N_Vector{ state, self.gpu_density };
             const push = [_]u32{ Grid.n[0], Grid.n[1], Grid.n[2] };
-            if (a.N_VKernelRun_Vulkan(self.density_kernel, 2, &bindings, &gpu_groups, &push, @sizeOf(@TypeOf(push)), 2) != 0) return error.KernelFailed;
+            if (a.N_VKernelRun_Vulkan(self.density_kernel, 2, &bindings, &density_groups, &push, @sizeOf(@TypeOf(push)), 2) != 0) return error.KernelFailed;
             a.N_VCopyFromDevice_Vulkan(self.gpu_density);
             @memcpy(self.prob, a.N_VGetHostArrayPointer_Vulkan(self.gpu_density)[0..self.ndofs]);
         } else {
@@ -1047,37 +1077,32 @@ fn closePeriodicBox(out: []f32, field: []const f64) void {
     };
 }
 
-/// ARKODE RHS callback for the split real/imaginary Schrödinger system.
-export fn Rhs(
-    tn: a.sunrealtype,
-    sunvec_y: a.N_Vector,
-    sunvec_f: a.N_Vector,
-    user_data: ?*anyopaque,
-) c_int {
-    _ = tn;
+/// ARKODE right-hand side callback for the split real/imaginary system on the CPU backends.
+fn rhsCallback(_: a.sunrealtype, y: a.N_Vector, f: a.N_Vector, user_data: ?*anyopaque) callconv(.c) c_int {
     const simulation: *Simulation = @ptrCast(@alignCast(user_data orelse return -1));
-    if (simulation.backend == .gpu) {
-        simulation.applyGpu(sunvec_y, sunvec_f) catch return -1;
-    } else {
-        simulation.applyCpu(simulation.hostState(sunvec_y), simulation.hostState(sunvec_f));
-    }
+    simulation.applyCpu(simulation.hostState(y), simulation.hostState(f));
+    simulation.rhs_evals += 1;
+    return 0;
+}
 
+/// ARKODE callback that takes a whole time step on the GPU.
+fn stepCallback(_: a.sunrealtype, h: a.sunrealtype, y: a.N_Vector, user_data: ?*anyopaque) callconv(.c) c_int {
+    const simulation: *Simulation = @ptrCast(@alignCast(user_data orelse return -1));
+    simulation.stepGpu(h, y) catch return -1;
     return 0;
 }
 
 /// Prints selected final ARKODE solver counters.
-fn ARKStepStats(arkode_mem: *anyopaque) void {
+fn printStepStats(arkode_mem: *anyopaque, rhs_evals: usize) void {
     var nsteps: c_long = 0;
     var nst_a: c_long = 0;
-    var nfe: c_long = 0;
 
     _ = a.ARKodeGetNumSteps(arkode_mem, &nsteps);
     _ = a.ARKodeGetNumStepAttempts(arkode_mem, &nst_a);
-    _ = a.ARKodeGetNumRhsEvals(arkode_mem, 0, &nfe);
 
     std.debug.print("\nFinal Solver Statistics:\n", .{});
     std.debug.print("    Internal solver steps = {}, (attempted = {})\n", .{ nsteps, nst_a });
-    std.debug.print("    Total explicit RHS evals = {}\n", .{nfe});
+    std.debug.print("    Total explicit RHS evals = {}\n", .{rhs_evals});
 }
 
 /// Reports whether `count` more threads can run at the same time.
@@ -1256,9 +1281,15 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("    ARKODE method = explicit classical RK4 (ERK), spectral radius of H ~= {e:.4}\n", .{spectral_radius});
     std.debug.print("    internal fixed substeps per output step = {}, step = {e:.4}\n", .{ internal_substeps, hfixed });
 
-    // Configure ARKODE for fixed-step explicit evolution.
-    var arkode_mem: ?*anyopaque = a.ARKStepCreate(Rhs, null, T0, sunvec_y, sunctx) orelse {
-        std.debug.print("ERROR: ARKStepCreate failed\n", .{});
+    // Configure ARKODE for fixed-step explicit evolution. On the GPU it only runs the time loop:
+    // its own RK4 combines the stages in separate vector operations, which take about as long as the
+    // Hamiltonian. The CPU backends use ARKODE's RK4.
+    const created = if (backend == .gpu)
+        a.UserStepCreate(stepCallback, T0, sunvec_y, sunctx)
+    else
+        a.ARKStepCreate(rhsCallback, null, T0, sunvec_y, sunctx);
+    var arkode_mem: ?*anyopaque = created orelse {
+        std.debug.print("ERROR: creating the ARKODE integrator failed\n", .{});
         return error.SetupFailed;
     };
     defer a.ARKodeFree(&arkode_mem);
@@ -1267,7 +1298,7 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("ERROR: ARKodeSetUserData failed\n", .{});
         return error.SetupFailed;
     }
-    if (a.ARKStepSetTableNum(arkode_mem.?, arkode_dirk_none, a.ARKODE_KUTTA_RK4a_4_4) != 0) {
+    if (backend != .gpu and a.ARKStepSetTableNum(arkode_mem.?, arkode_dirk_none, a.ARKODE_KUTTA_RK4a_4_4) != 0) {
         std.debug.print("ERROR: ARKStepSetTableNum failed\n", .{});
         return error.SetupFailed;
     }
@@ -1362,7 +1393,7 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("Timing: stepping {d:.3}s, diagnostics {d:.3}s, saving {d:.3}s, total {d:.3}s\n", .{ stepping_seconds, diagnostic_seconds, saving_seconds, elapsedSeconds(init.io, run_start) });
     // Close with final solver counters and packet diagnostics.
     std.debug.print("-----------------------------------------------------------------------------------------------------------------\n", .{});
-    ARKStepStats(arkode_mem.?);
+    printStepStats(arkode_mem.?, simulation.rhs_evals);
     std.debug.print("    Expected steps = {} ({} outputs x {} substeps)\n", .{ frames * internal_substeps, frames, internal_substeps });
     std.debug.print("Wrote ParaView output under schrodinger3d/\n", .{});
     const before_crystal = diagnostics.norm - diagnostics.in_crystal - diagnostics.beyond_crystal;

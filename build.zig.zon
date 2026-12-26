@@ -11,8 +11,8 @@
             .hash = "vtu_writer-0.0.1-jCl2qZwiAQCh-I4qj46D2jgrNjwCdgA_HFHTxeGJKa7G",
         },
         .mfem = .{
-            .url = "https://github.com/mm318/mfem/archive/e068569d372b7149e964f16ed32dd9b73ddf11da.tar.gz",
-            .hash = "mfem-4.10.0+cec2c875c07a-gNcFhLmthQFdscKudLsO6neU-DeCTRxi7EOClcj7RHhg",
+            .url = "https://github.com/mm318/mfem/archive/6248d2f48cb155df8094fe4fe92c51a6dbb59927.tar.gz",
+            .hash = "mfem-4.10.0+cec2c875c07a-gNcFhLmthQHpU0CoiOue58P5YXVZSPZPIBgHvXAIQAhP",
         },
     },
 

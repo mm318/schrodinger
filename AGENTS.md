@@ -31,7 +31,10 @@ print exactly these diagnostic rows (`cpu` has only been checked for one frame):
     2  0.000420  0.9999479299  1.346208  0.600000  0.600000  0.282732  0.176026  0.176026  2.684274
 ```
 
-Stepping takes about 14 s per output with `gpu`, 32 s with `stencil` and 270 s with `cpu` (MFEM),
+The `gpu` backend takes its RK4 steps in `src/hamiltonian.slang`; the other two use ARKODE's RK4, so
+this comparison also checks the GPU's time stepping.
+
+Stepping takes about 4.4 s per output with `gpu`, 32 s with `stencil` and 270 s with `cpu` (MFEM),
 so don't use `cpu` for full runs. A full `stencil` run has not been compared with a full `gpu` run
 on this mesh.
 
@@ -48,9 +51,8 @@ A full run with default options must end with `Unaccounted probability` near `-2
 It compares the norm with the losses to the crystal and the ends. Runs of a few frames show about
 `-3e-6`, because the losses at launch change quickly.
 The program itself aborts if the norm exceeds 1.5. The run should report 3,800 steps
-and 15,200 RHS evaluations. On the Radeon 890M (Mesa RADV), a full GPU run takes 25-40 min,
-depending on other load, and needs about 12 GB of free memory during setup and 7 GB after it
-(scaled from the shorter box, not measured).
+and 15,200 RHS evaluations. On the Radeon 890M (Mesa RADV), a full GPU run takes about 10 min
+(115-127 ms per step, about 1 min of setup) and has a peak resident size of 13 GB.
 
 ### Reflection
 
@@ -75,8 +77,8 @@ A full run with default options ends with (GPU, 2026-12-25):
   strips; losses there count as launch losses until the packet's center reaches the crystal.
 - reflected / through: `0.4516588 / 0.0000937`; unaccounted: `-2.79e-7`
 
-That run predates the separate launch loss, so the end losses were split afterwards from its saved
-frames.
+The GPU's previous time stepping (ARKODE's RK4 with a separate Hamiltonian kernel) gave the same
+digits, and its 101 saved frames differ from these by at most 5.3e-9 of the frame's peak.
 
 At that time the reflected packet has not left yet (center `x = 1.43`), and the 0.2% still inside
 the crystal is still leaking out, so the transmitted part would grow in a longer run.
@@ -112,3 +114,6 @@ not use it.
 During development the dependency manifests may point to sibling repositories. Update the release
 pins in dependency order (kompute → arkode-zig → mfem → schrodinger, and vtu-writer →
 schrodinger) after those changes are pushed.
+
+Zig's own `--fork` option builds with a local copy of a dependency, including an indirect one such
+as `arkode-zig`, without editing any manifest: `zig build -Doptimize=fast --fork=../arkode-zig`.
